@@ -1,0 +1,365 @@
+import { env } from '../config/env';
+import { AppError } from '../errors/AppError';
+
+export interface AgentMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_call_id?: string;
+  name?: string;
+  tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
+}
+
+export interface AgentTool {
+  type: 'function';
+  function: { name: string; description?: string; parameters: unknown };
+}
+
+export interface AgentCompletion {
+  message: AgentMessage;
+  provider?: string;
+}
+
+export interface LlmProvider {
+  readonly configured: boolean;
+  readonly name?: string;
+  complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion>;
+}
+
+const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+
+function providerError(status?: number, detail?: string, secret?: string): AppError {
+  const suffix = status ? ` (HTTP ${status})` : '';
+  const safeDetail = detail
+    ?.replace(secret ? secret : /$^/, '[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 240);
+  return new AppError(503, 'AgentUnavailable', `The AI agent provider is unavailable${suffix}${safeDetail ? `: ${safeDetail}` : ''}`);
+}
+
+function parseProviderError(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const error = (payload as { error?: { message?: unknown } }).error;
+  return typeof error?.message === 'string' ? error.message : undefined;
+}
+
+function retryAfterMs(response: Response): number | undefined {
+  const value = response.headers.get('retry-after');
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1_000);
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
+
+function retryDelayMs(retryAfter: number | undefined, retryNumber: number, baseMs: number): number {
+  if (retryAfter !== undefined) return retryAfter;
+  if (baseMs === 0) return 0;
+  const exponential = Math.min(baseMs * (2 ** (retryNumber - 1)), 10_000);
+  return Math.round(exponential * (0.5 + Math.random() * 0.5));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function logProviderEvent(event: Record<string, unknown>): void {
+  // Deliberately log only provider metadata and sanitized upstream messages.
+  // Never include request bodies, bearer tokens or API keys.
+  console.warn(JSON.stringify({ event: 'llm_provider', ...event }));
+}
+
+function safeProviderDetail(detail: string | undefined, secret: string | undefined): string | undefined {
+  if (!detail) return undefined;
+  return detail
+    .replace(secret ?? /$^/, '[redacted]')
+    .replace(/((?:api[_-]?key|token|secret|authorization)\s*[=:]\s*)[^\s,;]+/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+function normalizeCompatibleToolCalls(message: AgentMessage, tools: AgentTool[]): AgentMessage {
+  if (!message.tool_calls?.length) return message;
+  const knownNames = new Set(tools.map((tool) => tool.function.name));
+  return {
+    ...message,
+    tool_calls: message.tool_calls.map((call) => {
+      const rawName = call.function.name;
+      if (knownNames.has(rawName)) return call;
+      const normalizedName = rawName.split('<|')[0].trim();
+      return knownNames.has(normalizedName)
+        ? { ...call, function: { ...call.function, name: normalizedName } }
+        : call;
+    }),
+  };
+}
+
+export class OpenAiCompatibleProvider implements LlmProvider {
+  readonly configured: boolean;
+  readonly name: string = 'openai-compatible';
+  private readonly endpoint: string;
+
+  constructor(
+    private readonly apiKey = env.LLM_API_KEY,
+    private readonly model = env.LLM_MODEL,
+    baseUrl = env.LLM_BASE_URL,
+    private readonly timeoutMs = env.LLM_TIMEOUT_MS,
+    private readonly maxRetries = env.LLM_MAX_RETRIES,
+    private readonly retryBaseMs = env.LLM_RETRY_BASE_MS,
+  ) {
+    this.configured = Boolean(apiKey);
+    this.endpoint = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
+  }
+
+  async complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion> {
+    if (!this.configured) {
+      throw new AppError(503, 'AgentUnavailable', 'The AI agent provider is not configured');
+    }
+    const deadline = Date.now() + this.timeoutMs;
+    const requestBody = JSON.stringify({ model: this.model, messages, tools, tool_choice: 'auto' });
+    for (let retryNumber = 0; ; retryNumber += 1) {
+      const started = Date.now();
+      const controller = new AbortController();
+      const remainingMs = deadline - started;
+      if (remainingMs <= 0) throw providerError(undefined, 'request timed out', this.apiKey);
+      const timeout = setTimeout(() => controller.abort(), remainingMs);
+      try {
+        const response = await fetch(this.endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
+          body: requestBody,
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          let detail: string | undefined;
+          try { detail = parseProviderError(await response.json()); } catch { /* keep provider errors safe */ }
+          const retryable = response.status === 429 || response.status === 503;
+          const retryAfter = retryAfterMs(response);
+          logProviderEvent({ provider: this.name, status: response.status, retryable, retryNumber, retryAfterMs: retryAfter, durationMs: Date.now() - started, detail: safeProviderDetail(detail, this.apiKey) });
+          if (retryable && retryNumber < this.maxRetries) {
+            const delay = retryDelayMs(retryAfter, retryNumber + 1, this.retryBaseMs);
+            if (Date.now() + delay >= deadline) throw providerError(undefined, 'request timed out', this.apiKey);
+            await sleep(delay);
+            continue;
+          }
+          throw providerError(response.status, detail, this.apiKey);
+        }
+        const payload = await response.json() as { choices?: Array<{ message?: AgentMessage }> };
+        const message = payload.choices?.[0]?.message;
+        if (!message || (message.content == null && !message.tool_calls?.length)) {
+          throw new AppError(503, 'AgentUnavailable', 'The AI agent returned no usable response');
+        }
+        logProviderEvent({ provider: this.name, status: response.status, retryNumber, durationMs: Date.now() - started });
+        return { message: normalizeCompatibleToolCalls(message, tools), provider: this.name };
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        const timedOut = error instanceof Error && error.name === 'AbortError';
+        logProviderEvent({ provider: this.name, status: null, retryNumber, durationMs: Date.now() - started, error: timedOut ? 'request timed out' : 'request failed' });
+        throw providerError(undefined, timedOut ? 'request timed out' : undefined, this.apiKey);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
+}
+
+interface GeminiPart {
+  text?: string;
+  functionCall?: { name?: string; args?: Record<string, unknown> };
+  functionResponse?: { name: string; response: Record<string, unknown> };
+}
+
+// Gemini's `parameters` field accepts its Schema subset, not an arbitrary
+// JSON Schema document. MCP/Zod schemas include JSON Schema metadata such as
+// `$schema` and `additionalProperties`, which Gemini rejects as unknown fields.
+// Keep the documented Gemini Schema fields and recurse through every nested
+// object/array so nested properties cannot reintroduce unsupported keywords.
+const GEMINI_SCHEMA_FIELDS = new Set([
+  'type', 'format', 'title', 'description', 'nullable', 'enum', 'items',
+  'maxItems', 'minItems', 'properties', 'required', 'minProperties',
+  'maxProperties', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern',
+  'example', 'anyOf', 'propertyOrdering', 'default',
+]);
+
+export function toGeminiSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(toGeminiSchema);
+  if (!schema || typeof schema !== 'object') return schema;
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (!GEMINI_SCHEMA_FIELDS.has(key)) continue;
+    if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
+      sanitized[key] = Object.fromEntries(Object.entries(value).map(([propertyName, propertySchema]) => [propertyName, toGeminiSchema(propertySchema)]));
+    } else if (key === 'example' || key === 'default') {
+      // These are literal values, not nested schema documents.
+      sanitized[key] = value;
+    } else {
+      sanitized[key] = toGeminiSchema(value);
+    }
+  }
+  return sanitized;
+}
+
+function geminiContents(messages: AgentMessage[]): { systemInstruction?: { parts: Array<{ text: string }> }; contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> } {
+  const system = messages.filter((message) => message.role === 'system').map((message) => message.content ?? '').filter(Boolean).join('\n');
+  const contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = [];
+  for (const message of messages) {
+    if (message.role === 'system') continue;
+    if (message.role === 'tool') {
+      const previous = contents.at(-1);
+      const response = (() => {
+        try { return JSON.parse(message.content ?? '{}') as Record<string, unknown>; } catch { return { text: message.content ?? '' }; }
+      })();
+      const part: GeminiPart = { functionResponse: { name: message.name ?? message.tool_call_id ?? 'tool', response } };
+      if (previous?.role === 'user' && previous.parts.every((item) => item.functionResponse)) previous.parts.push(part);
+      else contents.push({ role: 'user', parts: [part] });
+      continue;
+    }
+    const role = message.role === 'assistant' ? 'model' : 'user';
+    const parts: GeminiPart[] = [];
+    if (message.content) parts.push({ text: message.content });
+    for (const call of message.tool_calls ?? []) {
+      let args: Record<string, unknown> = {};
+      try { args = JSON.parse(call.function.arguments) as Record<string, unknown>; } catch { /* model output is validated by the agent loop */ }
+      parts.push({ functionCall: { name: call.function.name, args } });
+    }
+    if (parts.length) contents.push({ role, parts });
+  }
+  return {
+    ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+    contents,
+  };
+}
+
+export class GeminiProvider implements LlmProvider {
+  readonly configured: boolean;
+  readonly name = 'gemini';
+  private readonly endpoint: string;
+
+  constructor(
+    private readonly apiKey = env.LLM_API_KEY,
+    private readonly model = env.LLM_MODEL,
+    baseUrl = env.LLM_BASE_URL,
+    private readonly timeoutMs = env.GEMINI_TIMEOUT_MS,
+    private readonly maxRetries = env.LLM_MAX_RETRIES,
+    private readonly retryBaseMs = env.LLM_RETRY_BASE_MS,
+  ) {
+    this.configured = Boolean(apiKey);
+    // LLM_BASE_URL historically defaulted to OpenAI. Keep that default usable
+    // when switching only LLM_PROVIDER to gemini, while still allowing an
+    // explicit Gemini-compatible base URL.
+    const selectedBase = baseUrl === 'https://api.openai.com/v1' ? GEMINI_API_BASE_URL : baseUrl;
+    this.endpoint = `${selectedBase.replace(/\/$/, '')}/models/${encodeURIComponent(model)}:generateContent`;
+  }
+
+  async complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion> {
+    if (!this.configured) throw new AppError(503, 'AgentUnavailable', 'The AI agent provider is not configured');
+    const requestBody = JSON.stringify({
+      ...geminiContents(messages),
+      ...(tools.length ? { tools: [{ functionDeclarations: tools.map((tool) => ({
+        name: tool.function.name,
+        description: tool.function.description,
+        parameters: toGeminiSchema(tool.function.parameters),
+      })) }] } : {}),
+    });
+    const deadline = Date.now() + this.timeoutMs;
+    for (let retryNumber = 0; ; retryNumber += 1) {
+      const started = Date.now();
+      const controller = new AbortController();
+      const remainingMs = deadline - started;
+      if (remainingMs <= 0) throw providerError(undefined, 'request timed out', this.apiKey);
+      const timeout = setTimeout(() => controller.abort(), remainingMs);
+      try {
+        const response = await fetch(this.endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-goog-api-key': this.apiKey! },
+          body: requestBody,
+          signal: controller.signal,
+        });
+        let payload: { candidates?: Array<{ content?: { parts?: GeminiPart[] } }>; error?: { message?: string } };
+        try { payload = await response.json() as typeof payload; } catch { payload = {}; }
+        const retryable = response.status === 429 || response.status === 503;
+        if (!response.ok) {
+          logProviderEvent({ provider: this.name, status: response.status, retryable, retryNumber, retryAfterMs: retryAfterMs(response), durationMs: Date.now() - started, detail: safeProviderDetail(payload.error?.message, this.apiKey) });
+          if (retryable && retryNumber < this.maxRetries) {
+            const delay = retryDelayMs(retryAfterMs(response), retryNumber + 1, this.retryBaseMs);
+            if (Date.now() + delay >= deadline) throw providerError(undefined, 'request timed out', this.apiKey);
+            await sleep(delay);
+            continue;
+          }
+          throw providerError(response.status, payload.error?.message, this.apiKey);
+        }
+        const parts = payload.candidates?.[0]?.content?.parts ?? [];
+        const text = parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join('') || null;
+        const toolCalls = parts.flatMap((part, index) => part.functionCall?.name ? [{
+          id: `gemini_call_${index}`,
+          type: 'function' as const,
+          function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args ?? {}) },
+        }] : []);
+        if (text == null && toolCalls.length === 0) throw providerError(undefined, 'The model returned no usable response');
+        logProviderEvent({ provider: this.name, status: response.status, retryNumber, durationMs: Date.now() - started });
+        return { message: { role: 'assistant', content: text, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, provider: this.name };
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        logProviderEvent({ provider: this.name, status: null, retryNumber, durationMs: Date.now() - started, error: error instanceof Error && error.name === 'AbortError' ? 'request timed out' : 'request failed' });
+        throw providerError(undefined, error instanceof Error && error.name === 'AbortError' ? 'request timed out' : undefined);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
+}
+
+export class GroqProvider extends OpenAiCompatibleProvider {
+  override readonly name = 'groq';
+
+  constructor(
+    apiKey = env.GROQ_API_KEY,
+    model = env.GROQ_MODEL,
+    baseUrl = env.GROQ_BASE_URL,
+    timeoutMs = env.GROQ_TIMEOUT_MS,
+    maxRetries = env.LLM_MAX_RETRIES,
+    retryBaseMs = env.LLM_RETRY_BASE_MS,
+  ) {
+    super(apiKey, model, baseUrl, timeoutMs, maxRetries, retryBaseMs);
+  }
+}
+
+export class FallbackLlmProvider implements LlmProvider {
+  readonly configured: boolean;
+  readonly name = 'gemini->groq';
+  private primaryUnavailableUntil = 0;
+
+  constructor(
+    private readonly primary: LlmProvider,
+    private readonly fallback: LlmProvider,
+    private readonly primaryCooldownMs = env.LLM_PRIMARY_COOLDOWN_MS,
+  ) {
+    this.configured = primary.configured || fallback.configured;
+  }
+
+  async complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion> {
+    if (!this.primary.configured) return this.fallback.complete(messages, tools);
+    if (Date.now() < this.primaryUnavailableUntil) return this.fallback.complete(messages, tools);
+    try {
+      return await this.primary.complete(messages, tools);
+    } catch (error) {
+      if (!this.fallback.configured || !(error instanceof AppError) || error.code !== 'AgentUnavailable') throw error;
+      this.primaryUnavailableUntil = Date.now() + this.primaryCooldownMs;
+      logProviderEvent({ provider: this.name, fallback: 'groq', reason: 'primary unavailable' });
+      return this.fallback.complete(messages, tools);
+    }
+  }
+}
+
+export function createLlmProvider(): LlmProvider {
+  if (env.LLM_PROVIDER.toLowerCase() === 'gemini') {
+    // Keep the optional second provider inside the existing 45s browser budget
+    // when Gemini has used its full configured timeout.
+    return new FallbackLlmProvider(new GeminiProvider(), new GroqProvider(
+      env.GROQ_API_KEY,
+      env.GROQ_MODEL,
+      env.GROQ_BASE_URL,
+      env.GROQ_TIMEOUT_MS,
+      env.LLM_MAX_RETRIES,
+      env.LLM_RETRY_BASE_MS,
+    ));
+  }
+  return new OpenAiCompatibleProvider();
+}

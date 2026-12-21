@@ -1,0 +1,48 @@
+export type Diet = 'veg' | 'jain' | 'eggetarian' | 'nonveg';
+
+export interface User {
+  id: string; email: string; name?: string; city: string; diet: Diet; allergens: string[];
+  defaultBudget: number; address?: { label?: string | null; city: string; lat?: number | null; lng?: number | null };
+}
+export interface Dish { id: string; name: string; veg_type: string; jain_friendly: boolean; allergens: string[]; price: number; prep_minutes: number; spice_level: number; rating: number; }
+export interface Restaurant { id: string; name: string; city: string; cuisine: string; description: string; rating: number; price_band: number; is_open: boolean; }
+export interface SearchResult { restaurant: Restaurant; eta: { etaMinutes: number | null; distanceKm: number | null; travelMinutes: number | null; blockingIssue?: string | null } }
+export interface Cart { id: string; restaurantId: string; restaurant: Restaurant; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number; prepMinutes: number }>; subtotal: number; eta: { etaMinutes: number | null; blockingIssue?: string | null } }
+export interface Preview { confirmationId: string; expiresAt: string; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number }>; total: number; subtotal: number; deliveryFee: number; etaMinutes: number; deliveryAddress: { city: string } }
+export interface Order { orderId: string; status: string; total: number; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number }>; restaurantSnapshot: Restaurant; statusHistory: Array<{ status: string; at: string }>; etaMinutes: number; }
+export interface ToolResult { tool: string; ok: boolean; data?: any }
+
+const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:3000').replace(/\/$/, '');
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = localStorage.getItem('twiggy_token');
+  const response = await fetch(`${API_URL}${path}`, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init.headers || {}) },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.message || body.error || 'Something went wrong');
+  return body as T;
+}
+
+export const api = {
+  get token() { return localStorage.getItem('twiggy_token'); },
+  async login(email: string, password: string) { const result = await request<{ token: string; user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }); localStorage.setItem('twiggy_token', result.token); return result.user; },
+  async signup(payload: Record<string, unknown>) { const result = await request<{ token: string; user: User }>('/api/auth/signup', { method: 'POST', body: JSON.stringify(payload) }); localStorage.setItem('twiggy_token', result.token); return result.user; },
+  logout() { localStorage.removeItem('twiggy_token'); },
+  me: () => request<{ user: User }>('/api/auth/me'),
+  updateProfile: (payload: Partial<User> & { budget?: number }) => request<{ user: User }>('/api/profile', { method: 'PATCH', body: JSON.stringify(payload) }),
+  search: (params: string) => request<{ restaurants: SearchResult[]; count: number }>(`/api/restaurants?${params}`),
+  menu: (id: string, params = '') => request<{ restaurant: Restaurant; dishes: Dish[] }>(`/api/restaurants/${id}/menu${params ? `?${params}` : ''}`),
+  cart: () => request<{ cart: Cart | null }>('/api/cart'),
+  add: (dishId: string, quantity: number) => request<{ cart: Cart }>('/api/cart/items', { method: 'POST', body: JSON.stringify({ dishId, quantity }) }),
+  update: (dishId: string, quantity: number) => request<{ cart: Cart }>(`/api/cart/items/${dishId}`, { method: 'PATCH', body: JSON.stringify({ quantity }) }),
+  remove: (dishId: string) => request<{ cart: Cart | null }>(`/api/cart/items/${dishId}`, { method: 'DELETE' }),
+  preview: () => request<Preview>('/api/orders/preview', { method: 'POST', body: '{}' }),
+  place: (confirmationId: string) => request<{ order: Order }>('/api/orders/place', { method: 'POST', body: JSON.stringify({ confirmationId }) }),
+  orders: () => request<{ orders: Order[] }>('/api/orders'),
+  track: (id: string) => request<{ order: Order }>(`/api/orders/${id}`),
+  cancel: (id: string) => request<{ order: Order }>(`/api/orders/${id}/cancel`, { method: 'POST', body: '{}' }),
+  simulate: (id: string) => request<{ order: Order }>(`/api/orders/${id}/simulate`, { method: 'POST', body: '{}' }),
+  chat: (message: string, conversationId?: string, signal?: AbortSignal) => request<{ conversationId: string; reply: string; activities: Array<{ tool: string; ok: boolean }>; toolResults: ToolResult[] }>('/api/agent/chat', { method: 'POST', body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}) }), signal }),
+};

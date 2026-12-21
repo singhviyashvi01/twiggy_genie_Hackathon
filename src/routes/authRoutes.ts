@@ -16,6 +16,7 @@ authRouter.post('/signup', async (req, res, next) => {
       city: input.city,
       diet: input.diet,
       allergens: input.allergens,
+      foodPreferences: input.foodPreferences,
       defaultBudget: input.budget,
       address: input.address ?? null,
     });
@@ -44,4 +45,3 @@ authRouter.post('/login', async (req, res, next) => {
 authRouter.get('/me', requireBearerAuth, (req, res) => {
   res.json({ user: req.user });
 });
-

@@ -14,12 +14,15 @@ interface SearchFilters {
   budget?: number;
   max_eta?: number;
   diet?: AuthenticatedUser['diet'];
+  exclude_allergens?: string | string[];
+  min_spice?: number;
 }
 
 interface MenuFilters {
   diet?: AuthenticatedUser['diet'];
   exclude_allergen?: string | string[];
   max_spice?: number;
+  min_spice?: number;
   max_price?: number;
   query?: string;
 }
@@ -29,9 +32,17 @@ function escapeRegex(value: string): string {
 }
 
 export async function searchRestaurants(user: AuthenticatedUser, filters: SearchFilters) {
+  const preferredCuisines = filters.cuisine ? [] : (user.foodPreferences ?? []);
+  const effectiveBudget = filters.budget ?? user.defaultBudget;
+  const requestedDiet = filters.diet ?? user.diet;
+  const requestedAllergens = filters.exclude_allergens === undefined
+    ? []
+    : Array.isArray(filters.exclude_allergens) ? filters.exclude_allergens : filters.exclude_allergens.split(',');
+  const excludedAllergens = new Set(normalizeAllergens([...user.allergens, ...requestedAllergens]));
   const restaurants = await Restaurant.find({
     ...(filters.city ? { city: filters.city } : { city: user.city }),
     ...(filters.cuisine ? { cuisine: { $regex: `^${escapeRegex(filters.cuisine)}$`, $options: 'i' } } : {}),
+    ...(!filters.cuisine && preferredCuisines.length > 0 ? { cuisine: { $in: preferredCuisines } } : {}),
     ...(filters.min_rating !== undefined ? { rating: { $gte: filters.min_rating } } : {}),
     ...(filters.open_only !== false ? { is_open: true } : {}),
     ...(filters.price !== undefined ? { price_band: { $lte: filters.price } } : {}),
@@ -49,9 +60,11 @@ export async function searchRestaurants(user: AuthenticatedUser, filters: Search
 
   const results = restaurants.map((restaurant) => {
     const eligibleDishes = (dishesByRestaurant.get(restaurant.id) ?? []).filter((dish) => {
-      if (filters.budget !== undefined && dish.price > filters.budget) return false;
-      const diet = filters.diet ?? user.diet;
-      return dietAllowsDish(diet, dish.veg_type) && (diet !== 'jain' || dish.jain_friendly)
+      if (dish.price > effectiveBudget) return false;
+      if (filters.min_spice !== undefined && dish.spice_level < filters.min_spice) return false;
+      if (normalizeAllergens(dish.allergens).some((allergen) => excludedAllergens.has(allergen))) return false;
+      return dietAllowsDish(user.diet, dish.veg_type) && (user.diet !== 'jain' || dish.jain_friendly)
+        && dietAllowsDish(requestedDiet, dish.veg_type) && (requestedDiet !== 'jain' || dish.jain_friendly)
         && validateDishPolicy(user, dish).every((issue) => !issue.includes('diet') && !issue.includes('Jain'));
     });
     const prepMinutes = eligibleDishes.length > 0
@@ -61,7 +74,7 @@ export async function searchRestaurants(user: AuthenticatedUser, filters: Search
       ? { distanceKm: null, travelMinutes: null, etaMinutes: null, blockingIssue: 'No dish matches the requested filters' }
       : calculateEta(prepMinutes, restaurant, user.address);
     return { restaurant, eta };
-  }).filter((result) => filters.budget === undefined || result.eta.blockingIssue !== 'No dish matches the requested filters');
+  }).filter((result) => result.eta.blockingIssue !== 'No dish matches the requested filters');
 
   return results
     .filter((result) => filters.max_eta === undefined || (result.eta.etaMinutes !== null && result.eta.etaMinutes <= filters.max_eta))
@@ -72,22 +85,23 @@ export async function searchRestaurants(user: AuthenticatedUser, filters: Search
 export async function getRestaurantMenu(user: AuthenticatedUser, restaurantId: string, filters: MenuFilters) {
   const restaurant = await Restaurant.findOne({ id: restaurantId }).lean();
   if (!restaurant) throw new AppError(404, 'NotFound', 'Restaurant not found');
-  const diet = filters.diet ?? user.diet;
-  const excludedAllergens = normalizeAllergens(
-    filters.exclude_allergen === undefined
-      ? user.allergens
-      : Array.isArray(filters.exclude_allergen) ? filters.exclude_allergen : filters.exclude_allergen.split(','),
-  );
+  const requestedDiet = filters.diet ?? user.diet;
+  const requestedAllergens = filters.exclude_allergen === undefined
+    ? []
+    : Array.isArray(filters.exclude_allergen) ? filters.exclude_allergen : filters.exclude_allergen.split(',');
+  const excludedAllergens = normalizeAllergens([...user.allergens, ...requestedAllergens]);
   const excluded = new Set(excludedAllergens);
+  const effectiveMaxPrice = filters.max_price ?? user.defaultBudget;
   const dishes = await Dish.find({ restaurant_id: restaurantId }).lean();
   const filtered = dishes.filter((dish) => {
-    if (!dietAllowsDish(diet, dish.veg_type) || (diet === 'jain' && !dish.jain_friendly)) return false;
-    if (dish.allergens.some((allergen) => excluded.has(allergen))) return false;
+    if (!dietAllowsDish(user.diet, dish.veg_type) || (user.diet === 'jain' && !dish.jain_friendly)) return false;
+    if (!dietAllowsDish(requestedDiet, dish.veg_type) || (requestedDiet === 'jain' && !dish.jain_friendly)) return false;
+    if (normalizeAllergens(dish.allergens).some((allergen) => excluded.has(allergen))) return false;
     if (filters.max_spice !== undefined && dish.spice_level > filters.max_spice) return false;
-    if (filters.max_price !== undefined && dish.price > filters.max_price) return false;
+    if (filters.min_spice !== undefined && dish.spice_level < filters.min_spice) return false;
+    if (dish.price > effectiveMaxPrice) return false;
     if (filters.query && !dish.name.toLowerCase().includes(filters.query.toLowerCase())) return false;
     return true;
   });
   return { restaurant, dishes: filtered };
 }
-

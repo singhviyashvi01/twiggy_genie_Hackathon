@@ -1,8 +1,11 @@
 export type Diet = 'veg' | 'jain' | 'eggetarian' | 'nonveg';
+export type City = 'Bengaluru' | 'Mumbai' | 'Delhi' | 'Hyderabad' | 'Pune' | 'Chennai';
+export const supportedCities: City[] = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Pune', 'Chennai'];
+export const foodPreferenceOptions = ['Biryani', 'Chinese', 'Desserts', 'Healthy', 'North Indian', 'Seafood', 'South Indian', 'Street Food'] as const;
 
 export interface User {
   id: string; email: string; name?: string; city: string; diet: Diet; allergens: string[];
-  defaultBudget: number; address?: { label?: string | null; city: string; lat?: number | null; lng?: number | null };
+  defaultBudget: number; foodPreferences: string[]; address?: { label?: string | null; city: string; lat?: number | null; lng?: number | null };
 }
 export interface Dish { id: string; name: string; veg_type: string; jain_friendly: boolean; allergens: string[]; price: number; prep_minutes: number; spice_level: number; rating: number; }
 export interface Restaurant { id: string; name: string; city: string; cuisine: string; description: string; rating: number; price_band: number; is_open: boolean; }

@@ -46,7 +46,9 @@ export function createMcpServer(user: AuthenticatedUser): McpServer {
     inputSchema: z.object({
       city: z.string().trim().min(1).max(80).optional(), cuisine: z.string().trim().min(1).max(80).optional(),
       min_rating: z.number().finite().min(0).max(5).optional(), max_eta_minutes: z.number().int().min(1).max(1440).optional(),
-      max_price: z.number().finite().min(0).max(1_000_000).optional(), open_only: z.boolean().optional(),
+      max_price: z.number().finite().min(0).max(1_000_000).optional(), min_spice: z.number().int().min(0).max(5).optional(),
+      diet: diet.optional(), exclude_allergens: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).max(20)]).optional(),
+      open_only: z.boolean().optional(),
     }).strict(),
   }, safely(async ({ max_eta_minutes, max_price, ...filters }) => ({
     restaurants: await searchRestaurants(user, { ...filters, max_eta: max_eta_minutes, budget: max_price }),
@@ -59,7 +61,7 @@ export function createMcpServer(user: AuthenticatedUser): McpServer {
       restaurant_id: z.string().trim().min(1).max(30), query: z.string().trim().max(100).optional(), diet: diet.optional(),
       jain_only: z.boolean().optional(),
       exclude_allergens: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).max(20)]).optional(),
-      max_spice: z.number().int().min(0).max(5).optional(), max_price: z.number().finite().min(0).max(1_000_000).optional(),
+      max_spice: z.number().int().min(0).max(5).optional(), min_spice: z.number().int().min(0).max(5).optional(), max_price: z.number().finite().min(0).max(1_000_000).optional(),
     }).strict(),
   }, safely(async ({ restaurant_id, jain_only, exclude_allergens, ...filters }) => getRestaurantMenu(user, restaurant_id, {
     ...filters, diet: jain_only ? 'jain' : filters.diet, exclude_allergen: exclude_allergens,

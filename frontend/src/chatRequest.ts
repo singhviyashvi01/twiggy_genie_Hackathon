@@ -10,7 +10,7 @@ export function chatErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
   if (message.includes('timed out') || message.includes('AbortError')) return 'Twiggy timed out while waiting for an AI provider. Please try again.';
   if (message.includes('503') || message.includes('429') || message.includes('temporarily') || message.includes('unavailable')) {
-    return 'Gemini is temporarily busy. Please try again in a moment.';
+    return 'Twiggy\'s AI providers are temporarily busy. Please try again in a moment.';
   }
   if (message.includes('Failed to fetch') || message.includes('NetworkError')) return 'Twiggy could not reach the backend. Check that it is running and try again.';
   return message || 'Twiggy could not complete that request. Please try again.';

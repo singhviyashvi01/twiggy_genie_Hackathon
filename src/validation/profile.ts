@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { DIETS } from '../types/domain';
+import { DIETS, FOOD_PREFERENCES, SUPPORTED_CITIES } from '../types/domain';
 
-const citySchema = z.string().trim().min(1).max(80);
+const citySchema = z.enum(SUPPORTED_CITIES);
 
 export const addressSchema = z.object({
   label: z.string().trim().min(1).max(80).optional(),
@@ -18,6 +18,7 @@ export const profileFieldsSchema = z.object({
   city: citySchema,
   diet: z.enum(DIETS),
   allergens: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
+  foodPreferences: z.array(z.enum(FOOD_PREFERENCES)).max(8).default([]),
   budget: z.number().finite().min(0).max(1_000_000),
   address: addressSchema.nullable().optional(),
 }).strict();
@@ -40,4 +41,3 @@ export const loginSchema = z.object({
 }).strict();
 
 export const updateProfileSchema = profileFieldsSchema.partial().strict();
-

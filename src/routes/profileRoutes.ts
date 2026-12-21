@@ -19,6 +19,7 @@ profileRouter.patch('/', async (req, res, next) => {
     if (input.city !== undefined) updates.city = input.city;
     if (input.diet !== undefined) updates.diet = input.diet;
     if (input.allergens !== undefined) updates.allergens = input.allergens;
+    if (input.foodPreferences !== undefined) updates.foodPreferences = input.foodPreferences;
     if (input.budget !== undefined) updates.defaultBudget = input.budget;
     if (input.address !== undefined) updates.address = input.address;
     const user = await User.findByIdAndUpdate(req.user!.id, { $set: updates }, { returnDocument: 'after', runValidators: true });

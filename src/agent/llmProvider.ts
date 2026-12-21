@@ -22,17 +22,24 @@ export interface AgentCompletion {
 export interface LlmProvider {
   readonly configured: boolean;
   readonly name?: string;
+  readonly model?: string;
   complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion>;
+}
+
+class ProviderUnavailableError extends AppError {
+  constructor(message: string, readonly cooldownMs?: number) {
+    super(503, 'AgentUnavailable', message);
+  }
 }
 
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
-function providerError(status?: number, detail?: string, secret?: string): AppError {
+function providerError(status?: number, detail?: string, secret?: string, cooldownMs?: number): AppError {
   const suffix = status ? ` (HTTP ${status})` : '';
   const safeDetail = detail
     ?.replace(secret ? secret : /$^/, '[redacted]')
     .replace(/\s+/g, ' ').trim().slice(0, 240);
-  return new AppError(503, 'AgentUnavailable', `The AI agent provider is unavailable${suffix}${safeDetail ? `: ${safeDetail}` : ''}`);
+  return new ProviderUnavailableError(`The AI agent provider is unavailable${suffix}${safeDetail ? `: ${safeDetail}` : ''}`, cooldownMs);
 }
 
 function parseProviderError(payload: unknown): string | undefined {
@@ -98,7 +105,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
 
   constructor(
     private readonly apiKey = env.LLM_API_KEY,
-    private readonly model = env.LLM_MODEL,
+    readonly model = env.LLM_MODEL,
     baseUrl = env.LLM_BASE_URL,
     private readonly timeoutMs = env.LLM_TIMEOUT_MS,
     private readonly maxRetries = env.LLM_MAX_RETRIES,
@@ -132,26 +139,26 @@ export class OpenAiCompatibleProvider implements LlmProvider {
           try { detail = parseProviderError(await response.json()); } catch { /* keep provider errors safe */ }
           const retryable = response.status === 429 || response.status === 503;
           const retryAfter = retryAfterMs(response);
-          logProviderEvent({ provider: this.name, status: response.status, retryable, retryNumber, retryAfterMs: retryAfter, durationMs: Date.now() - started, detail: safeProviderDetail(detail, this.apiKey) });
+          logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryable, retryNumber, retryAfterMs: retryAfter, durationMs: Date.now() - started, detail: safeProviderDetail(detail, this.apiKey) });
           if (retryable && retryNumber < this.maxRetries) {
             const delay = retryDelayMs(retryAfter, retryNumber + 1, this.retryBaseMs);
-            if (Date.now() + delay >= deadline) throw providerError(undefined, 'request timed out', this.apiKey);
+            if (Date.now() + delay >= deadline) throw providerError(response.status, detail, this.apiKey, retryAfter);
             await sleep(delay);
             continue;
           }
-          throw providerError(response.status, detail, this.apiKey);
+          throw providerError(response.status, detail, this.apiKey, retryAfter);
         }
         const payload = await response.json() as { choices?: Array<{ message?: AgentMessage }> };
         const message = payload.choices?.[0]?.message;
         if (!message || (message.content == null && !message.tool_calls?.length)) {
           throw new AppError(503, 'AgentUnavailable', 'The AI agent returned no usable response');
         }
-        logProviderEvent({ provider: this.name, status: response.status, retryNumber, durationMs: Date.now() - started });
+        logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
         return { message: normalizeCompatibleToolCalls(message, tools), provider: this.name };
       } catch (error) {
         if (error instanceof AppError) throw error;
         const timedOut = error instanceof Error && error.name === 'AbortError';
-        logProviderEvent({ provider: this.name, status: null, retryNumber, durationMs: Date.now() - started, error: timedOut ? 'request timed out' : 'request failed' });
+        logProviderEvent({ provider: this.name, model: this.model, status: null, retryNumber, durationMs: Date.now() - started, error: timedOut ? 'request timed out' : 'request failed' });
         throw providerError(undefined, timedOut ? 'request timed out' : undefined, this.apiKey);
       } finally {
         clearTimeout(timeout);
@@ -233,8 +240,8 @@ export class GeminiProvider implements LlmProvider {
   private readonly endpoint: string;
 
   constructor(
-    private readonly apiKey = env.LLM_API_KEY,
-    private readonly model = env.LLM_MODEL,
+    private readonly apiKey = env.GEMINI_API_KEY ?? env.LLM_API_KEY,
+    readonly model = env.LLM_MODEL,
     baseUrl = env.LLM_BASE_URL,
     private readonly timeoutMs = env.GEMINI_TIMEOUT_MS,
     private readonly maxRetries = env.LLM_MAX_RETRIES,
@@ -276,14 +283,15 @@ export class GeminiProvider implements LlmProvider {
         try { payload = await response.json() as typeof payload; } catch { payload = {}; }
         const retryable = response.status === 429 || response.status === 503;
         if (!response.ok) {
-          logProviderEvent({ provider: this.name, status: response.status, retryable, retryNumber, retryAfterMs: retryAfterMs(response), durationMs: Date.now() - started, detail: safeProviderDetail(payload.error?.message, this.apiKey) });
+          const retryAfter = retryAfterMs(response);
+          logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryable, retryNumber, retryAfterMs: retryAfter, durationMs: Date.now() - started, detail: safeProviderDetail(payload.error?.message, this.apiKey) });
           if (retryable && retryNumber < this.maxRetries) {
-            const delay = retryDelayMs(retryAfterMs(response), retryNumber + 1, this.retryBaseMs);
-            if (Date.now() + delay >= deadline) throw providerError(undefined, 'request timed out', this.apiKey);
+            const delay = retryDelayMs(retryAfter, retryNumber + 1, this.retryBaseMs);
+            if (Date.now() + delay >= deadline) throw providerError(response.status, payload.error?.message, this.apiKey, retryAfter);
             await sleep(delay);
             continue;
           }
-          throw providerError(response.status, payload.error?.message, this.apiKey);
+          throw providerError(response.status, payload.error?.message, this.apiKey, retryAfter);
         }
         const parts = payload.candidates?.[0]?.content?.parts ?? [];
         const text = parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join('') || null;
@@ -293,11 +301,11 @@ export class GeminiProvider implements LlmProvider {
           function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args ?? {}) },
         }] : []);
         if (text == null && toolCalls.length === 0) throw providerError(undefined, 'The model returned no usable response');
-        logProviderEvent({ provider: this.name, status: response.status, retryNumber, durationMs: Date.now() - started });
+        logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
         return { message: { role: 'assistant', content: text, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, provider: this.name };
       } catch (error) {
         if (error instanceof AppError) throw error;
-        logProviderEvent({ provider: this.name, status: null, retryNumber, durationMs: Date.now() - started, error: error instanceof Error && error.name === 'AbortError' ? 'request timed out' : 'request failed' });
+        logProviderEvent({ provider: this.name, model: this.model, status: null, retryNumber, durationMs: Date.now() - started, error: error instanceof Error && error.name === 'AbortError' ? 'request timed out' : 'request failed' });
         throw providerError(undefined, error instanceof Error && error.name === 'AbortError' ? 'request timed out' : undefined);
       } finally {
         clearTimeout(timeout);
@@ -323,43 +331,80 @@ export class GroqProvider extends OpenAiCompatibleProvider {
 
 export class FallbackLlmProvider implements LlmProvider {
   readonly configured: boolean;
-  readonly name = 'gemini->groq';
-  private primaryUnavailableUntil = 0;
+  readonly name: string;
+  private readonly unavailableUntil = new Map<LlmProvider, number>();
+  private readonly providers: LlmProvider[];
 
   constructor(
-    private readonly primary: LlmProvider,
-    private readonly fallback: LlmProvider,
+    providers: LlmProvider | LlmProvider[],
+    fallback?: LlmProvider,
     private readonly primaryCooldownMs = env.LLM_PRIMARY_COOLDOWN_MS,
   ) {
-    this.configured = primary.configured || fallback.configured;
+    this.providers = Array.isArray(providers) ? providers : [providers, ...(fallback ? [fallback] : [])];
+    this.configured = this.providers.some((provider) => provider.configured);
+    this.name = this.providers.map((provider) => provider.name ?? 'provider').join('->');
   }
 
   async complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion> {
-    if (!this.primary.configured) return this.fallback.complete(messages, tools);
-    if (Date.now() < this.primaryUnavailableUntil) return this.fallback.complete(messages, tools);
-    try {
-      return await this.primary.complete(messages, tools);
-    } catch (error) {
-      if (!this.fallback.configured || !(error instanceof AppError) || error.code !== 'AgentUnavailable') throw error;
-      this.primaryUnavailableUntil = Date.now() + this.primaryCooldownMs;
-      logProviderEvent({ provider: this.name, fallback: 'groq', reason: 'primary unavailable' });
-      return this.fallback.complete(messages, tools);
+    let attempted = false;
+    let lastError: unknown;
+    for (let index = 0; index < this.providers.length; index += 1) {
+      const provider = this.providers[index];
+      if (!provider.configured) continue;
+      attempted = true;
+      const unavailableUntil = this.unavailableUntil.get(provider) ?? 0;
+      if (Date.now() < unavailableUntil) {
+        logProviderEvent({ provider: provider.name, model: provider.model, fallback: this.providers[index + 1]?.name ?? null, fallbackModel: this.providers[index + 1]?.model, reason: 'cooldown active', cooldownMs: unavailableUntil - Date.now() });
+        continue;
+      }
+      try {
+        return await provider.complete(messages, tools);
+      } catch (error) {
+        lastError = error;
+        if (!(error instanceof AppError) || error.code !== 'AgentUnavailable') throw error;
+        const cooldown = error instanceof ProviderUnavailableError && error.cooldownMs !== undefined
+          ? Math.max(this.primaryCooldownMs, error.cooldownMs)
+          : this.primaryCooldownMs;
+        this.unavailableUntil.set(provider, Date.now() + cooldown);
+        const next = this.providers[index + 1];
+        logProviderEvent({
+          provider: provider.name,
+          model: provider.model,
+          fallback: next?.name ?? null,
+          fallbackModel: next?.model,
+          reason: 'provider unavailable',
+          failure: error.message.slice(0, 180),
+          cooldownMs: cooldown,
+        });
+      }
     }
+    if (lastError) throw lastError;
+    if (!attempted) throw new AppError(503, 'AgentUnavailable', 'No configured AI provider is available');
+    throw new AppError(503, 'AgentUnavailable', 'All configured AI providers are unavailable');
   }
+}
+
+function providerFromChainEntry(entry: string): LlmProvider | undefined {
+  const separator = entry.indexOf(':');
+  if (separator <= 0 || separator === entry.length - 1) return undefined;
+  const provider = entry.slice(0, separator).trim().toLowerCase();
+  const model = entry.slice(separator + 1).trim();
+  if (provider !== 'groq' || !model) return undefined;
+  return new GroqProvider(env.GROQ_API_KEY, model, env.GROQ_BASE_URL, env.GROQ_TIMEOUT_MS, env.LLM_MAX_RETRIES, env.LLM_RETRY_BASE_MS);
+}
+
+function configuredFallbackProviders(): LlmProvider[] {
+  return env.LLM_FALLBACK_CHAIN.split(',')
+    .map((entry) => providerFromChainEntry(entry.trim()))
+    .filter((provider): provider is LlmProvider => Boolean(provider));
 }
 
 export function createLlmProvider(): LlmProvider {
   if (env.LLM_PROVIDER.toLowerCase() === 'gemini') {
-    // Keep the optional second provider inside the existing 45s browser budget
-    // when Gemini has used its full configured timeout.
-    return new FallbackLlmProvider(new GeminiProvider(), new GroqProvider(
-      env.GROQ_API_KEY,
-      env.GROQ_MODEL,
-      env.GROQ_BASE_URL,
-      env.GROQ_TIMEOUT_MS,
-      env.LLM_MAX_RETRIES,
-      env.LLM_RETRY_BASE_MS,
-    ));
+    return new FallbackLlmProvider([new GeminiProvider(), ...configuredFallbackProviders()]);
+  }
+  if (env.LLM_PROVIDER.toLowerCase() === 'groq') {
+    return new FallbackLlmProvider([new GroqProvider(), ...configuredFallbackProviders()]);
   }
   return new OpenAiCompatibleProvider();
 }

@@ -22,6 +22,7 @@ export function toAuthenticatedUser(user: {
   city: string;
   diet: Diet;
   allergens: string[];
+  foodPreferences: AuthenticatedUser['foodPreferences'];
   defaultBudget: number;
   address?: Address | null;
 }): AuthenticatedUser {
@@ -32,6 +33,7 @@ export function toAuthenticatedUser(user: {
     city: user.city,
     diet: user.diet,
     allergens: user.allergens,
+    foodPreferences: user.foodPreferences ?? [],
     defaultBudget: user.defaultBudget,
     address: user.address ?? undefined,
   };

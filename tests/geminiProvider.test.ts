@@ -151,6 +151,17 @@ describe('Gemini provider adapter', () => {
     expect(result.message.tool_calls?.[0].function.name).toBe('search_restaurants');
   });
 
+  it('returns ordinary conversational Groq responses without requiring tools', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'Hello! How can I help with dinner today?' } }],
+    }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = new GroqProvider('groq-test-key', 'openai/gpt-oss-20b', 'https://api.groq.com/openai/v1', 5000, 0, 0);
+    const result = await provider.complete([{ role: 'user', content: 'Hello Twiggy' }], []);
+    expect(result.message.content).toContain('How can I help');
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it('normalizes only a registered Groq tool name with an internal channel suffix', async () => {
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
       choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'groq-call', type: 'function', function: { name: 'search_restaurants<|channel|>analysis', arguments: '{}' } }] } }],
@@ -221,5 +232,74 @@ describe('Gemini provider adapter', () => {
     const fallback = { configured: true, complete: vi.fn(async () => ({ message: { role: 'assistant' as const, content: 'fallback' } })) };
     await expect(new FallbackLlmProvider(primary, fallback).complete([], [])).rejects.toMatchObject({ code: 'InvalidProviderRequest' });
     expect(fallback.complete).not.toHaveBeenCalled();
+  });
+
+  it('walks an ordered multi-model chain and preserves the same tool-call request', async () => {
+    const calls: string[] = [];
+    const providers = ['gemini', 'groq/openai/gpt-oss-20b', 'groq/openai/gpt-oss-120b', 'groq/qwen/qwen3-32b'].map((name, index) => ({
+      configured: true,
+      name,
+      complete: vi.fn(async (messages: AgentMessage[], receivedTools: AgentTool[]) => {
+        calls.push(`${name}:${messages[0]?.content}:${receivedTools[0]?.function.name}`);
+        if (index < 3) throw new AppError(503, 'AgentUnavailable', `${name} unavailable`);
+        return { provider: name, message: { role: 'assistant' as const, content: 'ready' } };
+      }),
+    }));
+    const chain = new FallbackLlmProvider(providers, undefined, 60_000);
+    const result = await chain.complete([{ role: 'system', content: 'system' }], tools);
+    expect(result.provider).toBe('groq/qwen/qwen3-32b');
+    expect(calls).toEqual([
+      'gemini:system:search_restaurants',
+      'groq/openai/gpt-oss-20b:system:search_restaurants',
+      'groq/openai/gpt-oss-120b:system:search_restaurants',
+      'groq/qwen/qwen3-32b:system:search_restaurants',
+    ]);
+  });
+
+  it('does not call a model again while its fallback cooldown is active', async () => {
+    const primary = {
+      configured: true,
+      name: 'gemini',
+      complete: vi.fn(async () => { throw new AppError(503, 'AgentUnavailable', 'quota exhausted'); }),
+    };
+    const fallback = {
+      configured: true,
+      name: 'groq/openai/gpt-oss-20b',
+      complete: vi.fn(async () => ({ provider: 'groq/openai/gpt-oss-20b', message: { role: 'assistant' as const, content: 'ok' } })),
+    };
+    const chain = new FallbackLlmProvider([primary, fallback], undefined, 60_000);
+    await chain.complete([], []);
+    await chain.complete([], []);
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(fallback.complete).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries the chain after all model cooldowns expire', async () => {
+    vi.useFakeTimers();
+    try {
+      const primary = {
+        configured: true,
+        name: 'gemini',
+        complete: vi.fn()
+          .mockRejectedValueOnce(new AppError(503, 'AgentUnavailable', 'temporary failure'))
+          .mockResolvedValue({ provider: 'gemini', message: { role: 'assistant' as const, content: 'recovered' } }),
+      };
+      const fallback = {
+        configured: true,
+        name: 'groq/openai/gpt-oss-20b',
+        complete: vi.fn(async () => { throw new AppError(503, 'AgentUnavailable', 'temporary failure'); }),
+      };
+      const chain = new FallbackLlmProvider([primary, fallback], undefined, 1_000);
+      await expect(chain.complete([], [])).rejects.toMatchObject({ code: 'AgentUnavailable' });
+      await expect(chain.complete([], [])).rejects.toMatchObject({ code: 'AgentUnavailable' });
+      expect(primary.complete).toHaveBeenCalledOnce();
+      expect(fallback.complete).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(1_001);
+      const result = await chain.complete([], []);
+      expect(result.message.content).toBe('recovered');
+      expect(primary.complete).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

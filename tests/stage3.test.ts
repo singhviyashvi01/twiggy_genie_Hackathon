@@ -125,6 +125,36 @@ describe('restaurant search and menu', () => {
       && !dish.allergens.includes('peanut') && dish.name.toLowerCase().includes('dosa')
     ))).toBe(true);
   });
+
+  it('finds actual Bengaluru veg dishes with peanut exclusion, spice and an explicit ₹300 budget without an address', async () => {
+    const token = await tokenFor({ city: 'Bengaluru', diet: 'veg', allergens: ['peanut'], budget: 100 });
+    const search = await request(app).get('/api/restaurants?city=Bengaluru&budget=300&min_spice=4')
+      .set('Authorization', `Bearer ${token}`);
+    expect(search.status).toBe(200);
+    expect(search.body.restaurants.length).toBeGreaterThan(0);
+    expect(search.body.restaurants.every((item: any) => item.eta.etaMinutes === null)).toBe(true);
+    expect(search.body.restaurants.every((item: any) => item.eta.blockingIssue?.includes('address'))).toBe(true);
+    const menu = await request(app).get(`/api/restaurants/${search.body.restaurants[0].restaurant.id}/menu?max_price=300&min_spice=4`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(menu.status).toBe(200);
+    expect(menu.body.dishes.length).toBeGreaterThan(0);
+    expect(menu.body.dishes.every((dish: any) => dish.veg_type === 'veg' && dish.price <= 300
+      && dish.spice_level >= 4 && !dish.allergens.includes('peanut'))).toBe(true);
+  });
+
+  it('returns actual Mumbai Jain dishes without requiring a delivery address', async () => {
+    const token = await tokenFor({ city: 'Mumbai', diet: 'jain', allergens: [], budget: 500 });
+    const search = await request(app).get('/api/restaurants?city=Mumbai&open_only=true')
+      .set('Authorization', `Bearer ${token}`);
+    expect(search.status).toBe(200);
+    expect(search.body.restaurants.length).toBeGreaterThan(0);
+    expect(search.body.restaurants.every((item: any) => item.eta.etaMinutes === null)).toBe(true);
+    const menu = await request(app).get(`/api/restaurants/${search.body.restaurants[0].restaurant.id}/menu?diet=jain&max_price=500`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(menu.status).toBe(200);
+    expect(menu.body.dishes.length).toBeGreaterThan(0);
+    expect(menu.body.dishes.every((dish: any) => dish.veg_type === 'veg' && dish.jain_friendly && dish.price <= 500)).toBe(true);
+  });
 });
 
 describe('cart routes and isolation', () => {

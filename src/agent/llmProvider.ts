@@ -17,6 +17,14 @@ export interface AgentTool {
 export interface AgentCompletion {
   message: AgentMessage;
   provider?: string;
+  usage?: AgentUsage;
+}
+
+export interface AgentUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  apiCalls?: number;
 }
 
 export interface LlmProvider {
@@ -64,6 +72,14 @@ function retryDelayMs(retryAfter: number | undefined, retryNumber: number, baseM
   return Math.round(exponential * (0.5 + Math.random() * 0.5));
 }
 
+function cooldownForResponse(status: number, retryAfter: number | undefined): number | undefined {
+  // A 429 applies to this model only. If the provider gives no Retry-After,
+  // advance immediately to the next configured model and keep this model out
+  // of the next request briefly, rather than retrying it repeatedly.
+  if (status === 429) return retryAfter ?? 1_000;
+  return retryAfter;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -85,13 +101,21 @@ function safeProviderDetail(detail: string | undefined, secret: string | undefin
 function normalizeCompatibleToolCalls(message: AgentMessage, tools: AgentTool[]): AgentMessage {
   if (!message.tool_calls?.length) return message;
   const knownNames = new Set(tools.map((tool) => tool.function.name));
+  const orderedNames = [...knownNames].sort((left, right) => right.length - left.length);
   return {
     ...message,
     tool_calls: message.tool_calls.map((call) => {
       const rawName = call.function.name;
       if (knownNames.has(rawName)) return call;
-      const normalizedName = rawName.split('<|')[0].trim();
-      return knownNames.has(normalizedName)
+      // Some Groq-compatible models append an internal channel marker, e.g.
+      // `get_menu<|channel|>commentary`. Match only a registered name at the
+      // beginning and preserve the original arguments unchanged.
+      const normalizedName = orderedNames.find((name) => {
+        if (!rawName.startsWith(name)) return false;
+        const suffix = rawName.slice(name.length);
+        return suffix.length > 0 && /^(?:<\||\s|\()/u.test(suffix);
+      });
+      return normalizedName
         ? { ...call, function: { ...call.function, name: normalizedName } }
         : call;
     }),
@@ -110,6 +134,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     private readonly timeoutMs = env.LLM_TIMEOUT_MS,
     private readonly maxRetries = env.LLM_MAX_RETRIES,
     private readonly retryBaseMs = env.LLM_RETRY_BASE_MS,
+    private readonly maxOutputTokens = env.LLM_MAX_OUTPUT_TOKENS,
   ) {
     this.configured = Boolean(apiKey);
     this.endpoint = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
@@ -120,7 +145,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       throw new AppError(503, 'AgentUnavailable', 'The AI agent provider is not configured');
     }
     const deadline = Date.now() + this.timeoutMs;
-    const requestBody = JSON.stringify({ model: this.model, messages, tools, tool_choice: 'auto' });
+    const requestBody = JSON.stringify({ model: this.model, messages, tools, tool_choice: 'auto', max_tokens: this.maxOutputTokens });
     for (let retryNumber = 0; ; retryNumber += 1) {
       const started = Date.now();
       const controller = new AbortController();
@@ -137,24 +162,34 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         if (!response.ok) {
           let detail: string | undefined;
           try { detail = parseProviderError(await response.json()); } catch { /* keep provider errors safe */ }
-          const retryable = response.status === 429 || response.status === 503;
+          const retryable = (response.status === 429 || response.status === 503)
+            && !((this.name === 'groq' || this.name === 'openrouter') && response.status === 429);
           const retryAfter = retryAfterMs(response);
           logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryable, retryNumber, retryAfterMs: retryAfter, durationMs: Date.now() - started, detail: safeProviderDetail(detail, this.apiKey) });
           if (retryable && retryNumber < this.maxRetries) {
             const delay = retryDelayMs(retryAfter, retryNumber + 1, this.retryBaseMs);
-            if (Date.now() + delay >= deadline) throw providerError(response.status, detail, this.apiKey, retryAfter);
+            if (Date.now() + delay >= deadline) throw providerError(response.status, detail, this.apiKey, cooldownForResponse(response.status, retryAfter));
             await sleep(delay);
             continue;
           }
-          throw providerError(response.status, detail, this.apiKey, retryAfter);
+          throw providerError(response.status, detail, this.apiKey, cooldownForResponse(response.status, retryAfter));
         }
-        const payload = await response.json() as { choices?: Array<{ message?: AgentMessage }> };
+        const payload = await response.json() as { choices?: Array<{ message?: AgentMessage }>; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } };
         const message = payload.choices?.[0]?.message;
         if (!message || (message.content == null && !message.tool_calls?.length)) {
           throw new AppError(503, 'AgentUnavailable', 'The AI agent returned no usable response');
         }
         logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
-        return { message: normalizeCompatibleToolCalls(message, tools), provider: this.name };
+        return {
+          message: normalizeCompatibleToolCalls(message, tools),
+          provider: this.name,
+          usage: payload.usage ? {
+            inputTokens: payload.usage.prompt_tokens,
+            outputTokens: payload.usage.completion_tokens,
+            totalTokens: payload.usage.total_tokens,
+            apiCalls: retryNumber + 1,
+          } : undefined,
+        };
       } catch (error) {
         if (error instanceof AppError) throw error;
         const timedOut = error instanceof Error && error.name === 'AbortError';
@@ -240,12 +275,13 @@ export class GeminiProvider implements LlmProvider {
   private readonly endpoint: string;
 
   constructor(
-    private readonly apiKey = env.GEMINI_API_KEY ?? env.LLM_API_KEY,
+    private readonly apiKey = env.GEMINI_API_KEY || env.LLM_API_KEY,
     readonly model = env.LLM_MODEL,
     baseUrl = env.LLM_BASE_URL,
     private readonly timeoutMs = env.GEMINI_TIMEOUT_MS,
     private readonly maxRetries = env.LLM_MAX_RETRIES,
     private readonly retryBaseMs = env.LLM_RETRY_BASE_MS,
+    private readonly maxOutputTokens = env.LLM_MAX_OUTPUT_TOKENS,
   ) {
     this.configured = Boolean(apiKey);
     // LLM_BASE_URL historically defaulted to OpenAI. Keep that default usable
@@ -259,6 +295,7 @@ export class GeminiProvider implements LlmProvider {
     if (!this.configured) throw new AppError(503, 'AgentUnavailable', 'The AI agent provider is not configured');
     const requestBody = JSON.stringify({
       ...geminiContents(messages),
+      generationConfig: { maxOutputTokens: this.maxOutputTokens },
       ...(tools.length ? { tools: [{ functionDeclarations: tools.map((tool) => ({
         name: tool.function.name,
         description: tool.function.description,
@@ -279,19 +316,21 @@ export class GeminiProvider implements LlmProvider {
           body: requestBody,
           signal: controller.signal,
         });
-        let payload: { candidates?: Array<{ content?: { parts?: GeminiPart[] } }>; error?: { message?: string } };
+        let payload: { candidates?: Array<{ content?: { parts?: GeminiPart[] } }>; error?: { message?: string }; usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } };
         try { payload = await response.json() as typeof payload; } catch { payload = {}; }
-        const retryable = response.status === 429 || response.status === 503;
+        // Gemini quota/rate-limit responses must immediately move to the
+        // fallback chain. Only transient 503 responses are retried here.
+        const retryable = response.status === 503;
         if (!response.ok) {
           const retryAfter = retryAfterMs(response);
           logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryable, retryNumber, retryAfterMs: retryAfter, durationMs: Date.now() - started, detail: safeProviderDetail(payload.error?.message, this.apiKey) });
           if (retryable && retryNumber < this.maxRetries) {
             const delay = retryDelayMs(retryAfter, retryNumber + 1, this.retryBaseMs);
-            if (Date.now() + delay >= deadline) throw providerError(response.status, payload.error?.message, this.apiKey, retryAfter);
+            if (Date.now() + delay >= deadline) throw providerError(response.status, payload.error?.message, this.apiKey, cooldownForResponse(response.status, retryAfter));
             await sleep(delay);
             continue;
           }
-          throw providerError(response.status, payload.error?.message, this.apiKey, retryAfter);
+          throw providerError(response.status, payload.error?.message, this.apiKey, cooldownForResponse(response.status, retryAfter));
         }
         const parts = payload.candidates?.[0]?.content?.parts ?? [];
         const text = parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join('') || null;
@@ -302,7 +341,16 @@ export class GeminiProvider implements LlmProvider {
         }] : []);
         if (text == null && toolCalls.length === 0) throw providerError(undefined, 'The model returned no usable response');
         logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
-        return { message: { role: 'assistant', content: text, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, provider: this.name };
+        return {
+          message: { role: 'assistant', content: text, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
+          provider: this.name,
+          usage: payload.usageMetadata ? {
+            inputTokens: payload.usageMetadata.promptTokenCount,
+            outputTokens: payload.usageMetadata.candidatesTokenCount,
+            totalTokens: payload.usageMetadata.totalTokenCount,
+            apiCalls: retryNumber + 1,
+          } : undefined,
+        };
       } catch (error) {
         if (error instanceof AppError) throw error;
         logProviderEvent({ provider: this.name, model: this.model, status: null, retryNumber, durationMs: Date.now() - started, error: error instanceof Error && error.name === 'AbortError' ? 'request timed out' : 'request failed' });
@@ -324,8 +372,27 @@ export class GroqProvider extends OpenAiCompatibleProvider {
     timeoutMs = env.GROQ_TIMEOUT_MS,
     maxRetries = env.LLM_MAX_RETRIES,
     retryBaseMs = env.LLM_RETRY_BASE_MS,
+    maxOutputTokens = env.LLM_MAX_OUTPUT_TOKENS,
   ) {
-    super(apiKey, model, baseUrl, timeoutMs, maxRetries, retryBaseMs);
+    super(apiKey, model, baseUrl, timeoutMs, maxRetries, retryBaseMs, maxOutputTokens);
+  }
+}
+
+export class OpenRouterProvider extends OpenAiCompatibleProvider {
+  override readonly name = 'openrouter';
+  override readonly configured: boolean;
+
+  constructor(
+    apiKey = env.OPENROUTER_API_KEY || env.OPEN_ROUTER_API_KEY,
+    model = env.OPENROUTER_MODEL ?? '',
+    baseUrl = env.OPENROUTER_BASE_URL,
+    timeoutMs = env.OPENROUTER_TIMEOUT_MS,
+    maxRetries = env.LLM_MAX_RETRIES,
+    retryBaseMs = env.LLM_RETRY_BASE_MS,
+    maxOutputTokens = env.LLM_MAX_OUTPUT_TOKENS,
+  ) {
+    super(apiKey, model, baseUrl, timeoutMs, maxRetries, retryBaseMs, maxOutputTokens);
+    this.configured = Boolean(apiKey && model);
   }
 }
 
@@ -363,7 +430,7 @@ export class FallbackLlmProvider implements LlmProvider {
         lastError = error;
         if (!(error instanceof AppError) || error.code !== 'AgentUnavailable') throw error;
         const cooldown = error instanceof ProviderUnavailableError && error.cooldownMs !== undefined
-          ? Math.max(this.primaryCooldownMs, error.cooldownMs)
+          ? error.cooldownMs
           : this.primaryCooldownMs;
         this.unavailableUntil.set(provider, Date.now() + cooldown);
         const next = this.providers[index + 1];
@@ -389,22 +456,49 @@ function providerFromChainEntry(entry: string): LlmProvider | undefined {
   if (separator <= 0 || separator === entry.length - 1) return undefined;
   const provider = entry.slice(0, separator).trim().toLowerCase();
   const model = entry.slice(separator + 1).trim();
-  if (provider !== 'groq' || !model) return undefined;
-  return new GroqProvider(env.GROQ_API_KEY, model, env.GROQ_BASE_URL, env.GROQ_TIMEOUT_MS, env.LLM_MAX_RETRIES, env.LLM_RETRY_BASE_MS);
+  if (!model) return undefined;
+  if (provider === 'gemini') return new GeminiProvider(env.GEMINI_API_KEY || env.LLM_API_KEY, model, undefined, env.GEMINI_TIMEOUT_MS, env.LLM_MAX_RETRIES, env.LLM_RETRY_BASE_MS);
+  if (provider === 'groq') return new GroqProvider(env.GROQ_API_KEY, model, env.GROQ_BASE_URL, env.GROQ_TIMEOUT_MS, env.LLM_MAX_RETRIES, env.LLM_RETRY_BASE_MS);
+  if (provider === 'openrouter') return new OpenRouterProvider(env.OPENROUTER_API_KEY || env.OPEN_ROUTER_API_KEY, model, env.OPENROUTER_BASE_URL, env.OPENROUTER_TIMEOUT_MS, env.LLM_MAX_RETRIES, env.LLM_RETRY_BASE_MS);
+  return undefined;
 }
 
-function configuredFallbackProviders(): LlmProvider[] {
-  return env.LLM_FALLBACK_CHAIN.split(',')
+function configuredModelList(...values: Array<string | undefined>): string[] {
+  return values.flatMap((value) => value ? value.split(',') : [])
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+function configuredFallbackProviders(excludeModel?: string): LlmProvider[] {
+  // The order is deliberate: Gemini models, then Groq models, then OpenRouter
+  // models, followed by any explicitly ordered provider:model entries.
+  const entries = [
+    ...configuredModelList(env.GEMINI_FALLBACK_MODELS, env.GEMINI_FALLBACK_MODEL, env.GEMINI_FALLBACK_MODEL_2, env.GEMINI_FALLBACK_MODEL_3).map((model) => `gemini:${model}`),
+    `groq:${env.GROQ_MODEL}`,
+    ...configuredModelList(env.GROQ_FALLBACK_MODELS, env.GROQ_FALLBACK_MODEL, env.GROQ_FALLBACK_MODEL_2).map((model) => `groq:${model}`),
+    ...(env.OPENROUTER_MODEL ? [`openrouter:${env.OPENROUTER_MODEL}`] : []),
+    ...configuredModelList(env.OPENROUTER_FALLBACK_MODELS, env.OPENROUTER_FALLBACK_MODEL, env.OPENROUTER_FALLBACK_MODEL_2, env.OPENROUTER_FALLBACK_MODEL_3).map((model) => `openrouter:${model}`),
+    ...env.LLM_FALLBACK_CHAIN.split(','),
+  ];
+  const seen = new Set<string>();
+  return entries
     .map((entry) => providerFromChainEntry(entry.trim()))
-    .filter((provider): provider is LlmProvider => Boolean(provider));
+    .filter((provider): provider is LlmProvider => {
+      if (!provider || provider.model === excludeModel || seen.has(`${provider.name}:${provider.model}`)) return false;
+      seen.add(`${provider.name}:${provider.model}`);
+      return true;
+    });
 }
 
 export function createLlmProvider(): LlmProvider {
   if (env.LLM_PROVIDER.toLowerCase() === 'gemini') {
-    return new FallbackLlmProvider([new GeminiProvider(), ...configuredFallbackProviders()]);
+    return new FallbackLlmProvider([new GeminiProvider(), ...configuredFallbackProviders(env.LLM_MODEL)]);
   }
   if (env.LLM_PROVIDER.toLowerCase() === 'groq') {
-    return new FallbackLlmProvider([new GroqProvider(), ...configuredFallbackProviders()]);
+    return new FallbackLlmProvider([new GroqProvider(), ...configuredFallbackProviders(env.GROQ_MODEL)]);
+  }
+  if (env.LLM_PROVIDER.toLowerCase() === 'openrouter') {
+    return new FallbackLlmProvider([new OpenRouterProvider(), ...configuredFallbackProviders(env.OPENROUTER_MODEL)]);
   }
   return new OpenAiCompatibleProvider();
 }

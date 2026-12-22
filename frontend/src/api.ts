@@ -5,7 +5,7 @@ export const foodPreferenceOptions = ['Biryani', 'Chinese', 'Desserts', 'Healthy
 
 export interface User {
   id: string; email: string; name?: string; city: string; diet: Diet; allergens: string[];
-  defaultBudget: number; foodPreferences: string[]; address?: { label?: string | null; city: string; lat?: number | null; lng?: number | null };
+  defaultBudget: number; foodPreferences: string[]; address?: { label?: string | null; line1?: string | null; city: string; lat?: number | null; lng?: number | null };
 }
 export interface Dish { id: string; name: string; veg_type: string; jain_friendly: boolean; allergens: string[]; price: number; prep_minutes: number; spice_level: number; rating: number; }
 export interface Restaurant { id: string; name: string; city: string; cuisine: string; description: string; rating: number; price_band: number; is_open: boolean; }
@@ -34,6 +34,7 @@ export const api = {
   async signup(payload: Record<string, unknown>) { const result = await request<{ token: string; user: User }>('/api/auth/signup', { method: 'POST', body: JSON.stringify(payload) }); localStorage.setItem('twiggy_token', result.token); return result.user; },
   logout() { localStorage.removeItem('twiggy_token'); },
   me: () => request<{ user: User }>('/api/auth/me'),
+  autocompleteAddress: (text: string, signal?: AbortSignal) => request<{ suggestions: Array<{ id: string; label: string; line1: string; city: string; lat: number; lng: number }> }>('/api/profile/autocomplete', { method: 'POST', body: JSON.stringify({ text }), signal }),
   updateProfile: (payload: Partial<User> & { budget?: number }) => request<{ user: User }>('/api/profile', { method: 'PATCH', body: JSON.stringify(payload) }),
   search: (params: string) => request<{ restaurants: SearchResult[]; count: number }>(`/api/restaurants?${params}`),
   menu: (id: string, params = '') => request<{ restaurant: Restaurant; dishes: Dish[] }>(`/api/restaurants/${id}/menu${params ? `?${params}` : ''}`),

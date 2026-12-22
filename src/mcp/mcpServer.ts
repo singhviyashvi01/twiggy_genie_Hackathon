@@ -1,8 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AppError } from '../errors/AppError';
-import { addCartItem, getCart } from '../services/cartService';
-import { getRestaurantMenu, searchRestaurants } from '../services/catalogService';
+import { addCartItem, getCart, removeCartItem, updateCartItem } from '../services/cartService';
+import { findIncompatibleDishMatches, getRestaurantMenu, searchRestaurants } from '../services/catalogService';
 import { cancelOrder, getOrder, placeOrder, previewOrder } from '../services/orderService';
 import type { AuthenticatedUser } from '../types/domain';
 import { DIETS } from '../types/domain';
@@ -45,13 +45,15 @@ export function createMcpServer(user: AuthenticatedUser): McpServer {
     description: 'Find open restaurants using catalog, diet, budget, rating and ETA filters.',
     inputSchema: z.object({
       city: z.string().trim().min(1).max(80).optional(), cuisine: z.string().trim().min(1).max(80).optional(),
+      query: z.string().trim().min(1).max(100).optional(),
       min_rating: z.number().finite().min(0).max(5).optional(), max_eta_minutes: z.number().int().min(1).max(1440).optional(),
-      max_price: z.number().finite().min(0).max(1_000_000).optional(), min_spice: z.number().int().min(0).max(5).optional(),
+      max_price: z.number().finite().min(0).max(1_000_000).optional(), min_spice: z.number().int().min(0).max(5).optional(), max_spice: z.number().int().min(0).max(5).optional(),
       diet: diet.optional(), exclude_allergens: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).max(20)]).optional(),
       open_only: z.boolean().optional(),
     }).strict(),
-  }, safely(async ({ max_eta_minutes, max_price, ...filters }) => ({
-    restaurants: await searchRestaurants(user, { ...filters, max_eta: max_eta_minutes, budget: max_price }),
+  }, safely(async ({ max_eta_minutes, max_price, query, ...filters }) => ({
+    restaurants: await searchRestaurants(user, { ...filters, query, max_eta: max_eta_minutes, budget: max_price }),
+    ...(query ? { incompatible_dishes: await findIncompatibleDishMatches(user, query, filters) } : {}),
   })));
 
   server.registerTool('get_menu', {
@@ -68,9 +70,20 @@ export function createMcpServer(user: AuthenticatedUser): McpServer {
   })));
 
   server.registerTool('add_to_cart', {
-    title: 'Add item to cart', description: 'Add a dish to the authenticated user cart after server-side policy and availability checks.',
-    inputSchema: z.object({ dish_id: z.string().trim().min(1).max(30), quantity: z.number().int().min(1).max(99) }).strict(),
-  }, safely(async ({ dish_id, quantity }) => ({ cart: await addCartItem(user, dish_id, quantity) })));
+    title: 'Change cart item',
+    description: 'Add, set the quantity of, or remove a dish in the authenticated user cart. Every operation rechecks ownership, availability, diet, allergens and server-side prices.',
+    inputSchema: z.object({
+      dish_id: z.string().trim().min(1).max(30),
+      quantity: z.number().int().min(1).max(99).optional(),
+      operation: z.enum(['add', 'set', 'remove']).optional(),
+    }).strict(),
+  }, safely(async ({ dish_id, quantity, operation = 'add' }) => {
+    if (operation === 'remove') return { cart: await removeCartItem(user, dish_id) };
+    if (quantity === undefined) throw new AppError(400, 'InvalidInput', 'Quantity is required for add and set cart operations');
+    return { cart: operation === 'set'
+      ? await updateCartItem(user, dish_id, quantity)
+      : await addCartItem(user, dish_id, quantity) };
+  }));
 
   server.registerTool('view_cart', {
     title: 'View cart', description: 'View the authenticated user cart with prices recalculated by the backend.',

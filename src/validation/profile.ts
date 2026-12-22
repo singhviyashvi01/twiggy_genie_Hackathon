@@ -5,6 +5,7 @@ const citySchema = z.enum(SUPPORTED_CITIES);
 
 export const addressSchema = z.object({
   label: z.string().trim().min(1).max(80).optional(),
+  line1: z.string().trim().min(3).max(240).optional(),
   city: citySchema,
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),

@@ -26,6 +26,7 @@ export function toAuthenticatedUser(user: {
   defaultBudget: number;
   address?: Address | null;
 }): AuthenticatedUser {
+  const address = user.address;
   return {
     id: user._id.toString(),
     email: user.email,
@@ -35,7 +36,13 @@ export function toAuthenticatedUser(user: {
     allergens: user.allergens,
     foodPreferences: user.foodPreferences ?? [],
     defaultBudget: user.defaultBudget,
-    address: user.address ?? undefined,
+    address: address ? {
+      ...(address.label !== undefined ? { label: address.label } : {}),
+      ...(address.line1 !== undefined ? { line1: address.line1 } : {}),
+      city: address.city,
+      ...(address.lat !== undefined ? { lat: address.lat } : {}),
+      ...(address.lng !== undefined ? { lng: address.lng } : {}),
+    } : undefined,
   };
 }
 

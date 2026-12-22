@@ -4,6 +4,7 @@ import { DIETS, FOOD_PREFERENCES, SUPPORTED_CITIES } from '../types/domain';
 const addressSchema = new Schema(
   {
     label: { type: String, trim: true, maxlength: 80 },
+    line1: { type: String, trim: true, maxlength: 240 },
     city: { type: String, required: true, trim: true, maxlength: 80 },
     lat: { type: Number, min: -90, max: 90 },
     lng: { type: Number, min: -180, max: 180 },

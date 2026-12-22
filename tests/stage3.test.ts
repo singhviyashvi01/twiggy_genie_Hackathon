@@ -11,6 +11,7 @@ import { User } from '../src/models/User';
 import { loadAndValidateDataset, seedCatalog } from '../src/services/datasetService';
 import { calculateEta, haversineDistanceKm } from '../src/services/etaService';
 import { normalizeAllergens, validateDishPolicy } from '../src/services/policyService';
+import { dishNameMatches } from '../src/services/catalogService';
 
 const app = createApp();
 let mongo: MongoMemoryServer;
@@ -93,6 +94,26 @@ describe('policy and ETA services', () => {
 });
 
 describe('restaurant search and menu', () => {
+  it('searches exact dish names and returns only relevant joined dishes', async () => {
+    const token = await tokenFor({ city: 'Bengaluru', diet: 'veg', budget: 500 });
+    expect(dishNameMatches('Mysore Masala Dosa (Special)', 'Mysore Masala Dosa')).toBe(true);
+    const response = await request(app).get('/api/restaurants?city=Bengaluru&query=Mysore%20Masala%20Dosa&budget=500')
+      .set('Authorization', `Bearer ${token}`);
+    expect(response.status).toBe(200);
+    expect(response.body.restaurants.length).toBeGreaterThan(0);
+    const dishes = response.body.restaurants.flatMap((result: any) => result.dishes);
+    expect(dishes.length).toBeGreaterThan(0);
+    expect(dishes.every((dish: any) => dishNameMatches(dish.name, 'Mysore Masala Dosa'))).toBe(true);
+  });
+
+  it('does not substitute a named dish excluded by the Jain profile', async () => {
+    const token = await tokenFor({ city: 'Bengaluru', diet: 'jain', budget: 500 });
+    const response = await request(app).get('/api/restaurants?city=Bengaluru&query=Mysore%20Masala%20Dosa&diet=jain&budget=500')
+      .set('Authorization', `Bearer ${token}`);
+    expect(response.status).toBe(200);
+    expect(response.body.restaurants).toEqual([]);
+  });
+
   it('filters closed restaurants by default and ranks open results', async () => {
     const token = await tokenWithAddress({ city: 'Mumbai' });
     const response = await request(app).get('/api/restaurants?city=Mumbai&open_only=true')
@@ -112,6 +133,35 @@ describe('restaurant search and menu', () => {
     expect(response.body.restaurants.every((result: { restaurant: { cuisine: string; rating: number }; eta: { etaMinutes: number } }) => (
       result.restaurant.cuisine === 'South Indian' && result.restaurant.rating >= 4 && result.eta.etaMinutes <= 60
     ))).toBe(true);
+  });
+
+  it('calculates ETA per dish and filters slow dishes independently', async () => {
+    const token = await tokenWithAddress({ city: 'Bengaluru', budget: 1_000_000 });
+    const all = await request(app).get('/api/restaurants?city=Bengaluru&budget=1000000')
+      .set('Authorization', `Bearer ${token}`);
+    expect(all.status).toBe(200);
+    const target = all.body.restaurants.find((result: any) => {
+      const etas = (result.dishes ?? []).map((dish: any) => dish.eta?.etaMinutes).filter((eta: any) => typeof eta === 'number');
+      return etas.length > 1 && Math.max(...etas) > Math.min(...etas);
+    });
+    expect(target).toBeDefined();
+    const limit = Math.min(...target.dishes.map((dish: any) => dish.eta.etaMinutes));
+    const filtered = await request(app).get(`/api/restaurants?city=Bengaluru&budget=1000000&max_eta=${limit}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(filtered.status).toBe(200);
+    const filteredTarget = filtered.body.restaurants.find((result: any) => result.restaurant.id === target.restaurant.id);
+    expect(filteredTarget).toBeDefined();
+    expect(filteredTarget.dishes.length).toBeLessThan(target.dishes.length);
+    expect(filteredTarget.dishes.every((dish: any) => (
+      dish.eta.etaMinutes <= limit && dish.eta.etaMinutes >= dish.prep_minutes
+    ))).toBe(true);
+    expect(filteredTarget.dishes.every((dish: any) => {
+      const expected = calculateEta(dish.prep_minutes, {
+        lat: filteredTarget.restaurant.lat,
+        lng: filteredTarget.restaurant.lng,
+      }, { lat: 13.04221, lng: 77.61355 });
+      return dish.eta.etaMinutes === expected.etaMinutes;
+    })).toBe(true);
   });
 
   it('returns menu fields and applies diet, allergen, spice, price, and text filters', async () => {

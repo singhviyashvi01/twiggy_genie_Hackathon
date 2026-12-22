@@ -7,6 +7,7 @@ export type FoodPreference = (typeof FOOD_PREFERENCES)[number];
 
 export interface Address {
   label?: string | null;
+  line1?: string | null;
   city: string;
   lat?: number | null;
   lng?: number | null;

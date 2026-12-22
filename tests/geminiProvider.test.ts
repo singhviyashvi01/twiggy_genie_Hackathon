@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createMcpServer } from '../src/mcp/mcpServer';
 import { AppError } from '../src/errors/AppError';
-import { FallbackLlmProvider, GeminiProvider, GroqProvider, type AgentMessage, type AgentTool } from '../src/agent/llmProvider';
+import { FallbackLlmProvider, GeminiProvider, GroqProvider, OpenRouterProvider, type AgentMessage, type AgentTool } from '../src/agent/llmProvider';
 
 const tools: AgentTool[] = [{
   type: 'function',
@@ -19,6 +19,8 @@ describe('Gemini provider adapter', () => {
       function: { name, description: tool.description, parameters: z.toJSONSchema(tool.inputSchema) },
     }));
     expect(actualTools).toHaveLength(8);
+    const searchSchema = actualTools.find((tool) => tool.function.name === 'search_restaurants')?.function.parameters as any;
+    expect(searchSchema.properties.max_spice).toBeDefined();
 
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
       candidates: [{ content: { parts: [{ functionCall: { name: 'add_to_cart', args: { dish_id: 'D0001', quantity: 2 } } }] } }],
@@ -49,6 +51,7 @@ describe('Gemini provider adapter', () => {
   it('uses Gemini native authentication and translates a function call for MCP', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
       candidates: [{ content: { parts: [{ functionCall: { name: 'search_restaurants', args: { city: 'Mumbai' } } }] } }],
+      usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 7, totalTokenCount: 19 },
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
     const provider = new GeminiProvider('secret-test-key', 'gemini-2.5-flash', 'https://generativelanguage.googleapis.com/v1beta', 5000);
@@ -66,7 +69,9 @@ describe('Gemini provider adapter', () => {
     const body = JSON.parse(String(init?.body));
     expect(body.systemInstruction.parts[0].text).toContain('Use tools');
     expect(body.tools[0].functionDeclarations[0].name).toBe('search_restaurants');
+    expect(body.generationConfig.maxOutputTokens).toBeGreaterThan(0);
     expect(completion.message.tool_calls?.[0].function.name).toBe('search_restaurants');
+    expect(completion.usage).toMatchObject({ inputTokens: 12, outputTokens: 7, totalTokens: 19, apiCalls: 1 });
     expect(JSON.parse(completion.message.tool_calls?.[0].function.arguments ?? '{}')).toEqual({ city: 'Mumbai' });
   });
 
@@ -115,12 +120,30 @@ describe('Gemini provider adapter', () => {
     expect(result.message.content).toBe('Ready');
   });
 
-  it('stops after bounded retry exhaustion for 429/503 responses', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 429, headers: { 'retry-after': '0' } }));
+  it('stops after bounded retry exhaustion for repeated Gemini 503 responses', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503, headers: { 'retry-after': '0' } }));
     vi.stubGlobal('fetch', fetchMock);
     const provider = new GeminiProvider('secret-test-key', 'gemini-3.8-flash', undefined, 5000, 2, 0);
     await expect(provider.complete([{ role: 'user', content: 'Hello' }], [])).rejects.toMatchObject({ code: 'AgentUnavailable' });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry Gemini quota HTTP 429 before fallback', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), {
+      status: 429, headers: { 'retry-after': '60' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const gemini = new GeminiProvider('secret-test-key', 'gemini-3.8-flash', undefined, 5000, 3, 0);
+    const next = {
+      configured: true,
+      name: 'groq',
+      model: 'fallback-model',
+      complete: vi.fn(async () => ({ provider: 'groq', message: { role: 'assistant' as const, content: 'fallback response' } })),
+    };
+    const result = await new FallbackLlmProvider([gemini, next]).complete([], []);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(next.complete).toHaveBeenCalledOnce();
+    expect(result.provider).toBe('groq');
   });
 
   it('aborts a Gemini request at the configured total timeout', async () => {
@@ -147,8 +170,75 @@ describe('Gemini provider adapter', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe('https://api.groq.com/openai/v1/chat/completions');
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer groq-test-key');
+    expect(JSON.parse(String(init?.body)).max_tokens).toBeGreaterThan(0);
     expect(result.provider).toBe('groq');
     expect(result.message.tool_calls?.[0].function.name).toBe('search_restaurants');
+  });
+
+  it('does not retry a Groq model after HTTP 429 and advances to the next model', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      error: { message: 'rate limited' },
+    }), { status: 429, headers: { 'retry-after': '60' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const rateLimited = new GroqProvider('groq-test-key', 'configured-model-a', 'https://api.groq.com/openai/v1', 5000, 3, 0);
+    const next = {
+      configured: true,
+      name: 'groq',
+      model: 'configured-model-b',
+      complete: vi.fn(async () => ({ provider: 'groq', message: { role: 'assistant' as const, content: 'fallback succeeded' } })),
+    };
+    const chain = new FallbackLlmProvider([rateLimited, next], undefined, 60_000);
+    const result = await chain.complete([{ role: 'user', content: 'Find food' }], tools);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(next.complete).toHaveBeenCalledOnce();
+    expect(result.message.content).toBe('fallback succeeded');
+  });
+
+  it('uses OpenRouter from its own environment configuration and preserves tool calls', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: null, tool_calls: [{
+        id: 'openrouter-call', type: 'function', function: { name: 'search_restaurants', arguments: '{"city":"Mumbai"}' },
+      }] } }],
+    }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = new OpenRouterProvider('openrouter-test-key', 'configured-openrouter-model', 'https://openrouter.ai/api/v1', 5000, 0, 0);
+    const result = await provider.complete([{ role: 'user', content: 'Find food' }], tools);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer openrouter-test-key');
+    expect(result.provider).toBe('openrouter');
+    expect(result.message.tool_calls?.[0].function.name).toBe('search_restaurants');
+  });
+
+  it('returns OpenRouter final text for the same agent response path used by Gemini and Groq', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'I found three vegetarian restaurants under ₹300.' } }],
+    }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = new OpenRouterProvider('openrouter-test-key', 'configured-openrouter-model', 'https://openrouter.ai/api/v1', 5000, 0, 0);
+    const result = await provider.complete([{ role: 'user', content: 'Find vegetarian food under ₹300' }], tools);
+    expect(result.provider).toBe('openrouter');
+    expect(result.message.content).toBe('I found three vegetarian restaurants under ₹300.');
+    expect(result.message.tool_calls).toBeUndefined();
+  });
+
+  it.each([
+    [404, 'model not found'],
+    [402, 'quota exceeded'],
+  ])('falls through OpenRouter HTTP %s without retrying the unavailable model', async (status, detail) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: { message: detail } }), { status }));
+    vi.stubGlobal('fetch', fetchMock);
+    const unavailable = new OpenRouterProvider('openrouter-test-key', 'unavailable-model', 'https://openrouter.ai/api/v1', 5000, 3, 0);
+    const next = {
+      configured: true,
+      name: 'groq',
+      model: 'next-model',
+      complete: vi.fn(async () => ({ provider: 'groq', message: { role: 'assistant' as const, content: 'next model response' } })),
+    };
+    const result = await new FallbackLlmProvider([unavailable, next]).complete([], []);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(next.complete).toHaveBeenCalledOnce();
+    expect(result.message.content).toBe('next model response');
   });
 
   it('returns ordinary conversational Groq responses without requiring tools', async () => {
@@ -164,11 +254,14 @@ describe('Gemini provider adapter', () => {
 
   it('normalizes only a registered Groq tool name with an internal channel suffix', async () => {
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
-      choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'groq-call', type: 'function', function: { name: 'search_restaurants<|channel|>analysis', arguments: '{}' } }] } }],
+      choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'groq-call', type: 'function', function: { name: 'get_menu<|channel|>commentary', arguments: '{"restaurant_id":"R001","max_price":300}' } }] } }],
     }), { status: 200 })));
     const provider = new GroqProvider('groq-test-key', 'openai/gpt-oss-20b', undefined, 5000, 0, 0);
-    const result = await provider.complete([{ role: 'user', content: 'Find food' }], tools);
-    expect(result.message.tool_calls?.[0].function.name).toBe('search_restaurants');
+    const result = await provider.complete([{ role: 'user', content: 'Find food' }], [{
+      type: 'function', function: { name: 'get_menu', parameters: {} },
+    }]);
+    expect(result.message.tool_calls?.[0].function.name).toBe('get_menu');
+    expect(result.message.tool_calls?.[0].function.arguments).toBe('{"restaurant_id":"R001","max_price":300}');
   });
 
   it('falls back to Groq only after the configured Gemini provider is unavailable', async () => {
@@ -236,7 +329,7 @@ describe('Gemini provider adapter', () => {
 
   it('walks an ordered multi-model chain and preserves the same tool-call request', async () => {
     const calls: string[] = [];
-    const providers = ['gemini', 'groq/openai/gpt-oss-20b', 'groq/openai/gpt-oss-120b', 'groq/qwen/qwen3-32b'].map((name, index) => ({
+    const providers = ['gemini', 'groq/model-a', 'groq/model-b', 'groq/model-c'].map((name, index) => ({
       configured: true,
       name,
       complete: vi.fn(async (messages: AgentMessage[], receivedTools: AgentTool[]) => {
@@ -247,12 +340,12 @@ describe('Gemini provider adapter', () => {
     }));
     const chain = new FallbackLlmProvider(providers, undefined, 60_000);
     const result = await chain.complete([{ role: 'system', content: 'system' }], tools);
-    expect(result.provider).toBe('groq/qwen/qwen3-32b');
+    expect(result.provider).toBe('groq/model-c');
     expect(calls).toEqual([
       'gemini:system:search_restaurants',
-      'groq/openai/gpt-oss-20b:system:search_restaurants',
-      'groq/openai/gpt-oss-120b:system:search_restaurants',
-      'groq/qwen/qwen3-32b:system:search_restaurants',
+      'groq/model-a:system:search_restaurants',
+      'groq/model-b:system:search_restaurants',
+      'groq/model-c:system:search_restaurants',
     ]);
   });
 

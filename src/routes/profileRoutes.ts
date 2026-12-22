@@ -3,12 +3,23 @@ import { User } from '../models/User';
 import { requireBearerAuth } from '../middleware/auth';
 import { updateProfileSchema } from '../validation/profile';
 import { toAuthenticatedUser } from '../services/authService';
+import { autocompleteAddress, resolveDeliveryAddress } from '../services/geocodingService';
+import { z } from 'zod';
 
 export const profileRouter = Router();
 profileRouter.use(requireBearerAuth);
 
 profileRouter.get('/', (_req, res) => {
   res.json({ user: _req.user });
+});
+
+profileRouter.post('/autocomplete', async (req, res, next) => {
+  try {
+    const input = z.object({ text: z.string().trim().min(3).max(200) }).strict().parse(req.body);
+    res.json({ suggestions: await autocompleteAddress(input.text) });
+  } catch (error) {
+    next(error);
+  }
 });
 
 profileRouter.patch('/', async (req, res, next) => {
@@ -21,7 +32,9 @@ profileRouter.patch('/', async (req, res, next) => {
     if (input.allergens !== undefined) updates.allergens = input.allergens;
     if (input.foodPreferences !== undefined) updates.foodPreferences = input.foodPreferences;
     if (input.budget !== undefined) updates.defaultBudget = input.budget;
-    if (input.address !== undefined) updates.address = input.address;
+    if (input.address !== undefined) {
+      updates.address = input.address === null ? null : await resolveDeliveryAddress(input.address);
+    }
     const user = await User.findByIdAndUpdate(req.user!.id, { $set: updates }, { returnDocument: 'after', runValidators: true });
     if (!user) {
       res.status(404).json({ error: 'NotFound', message: 'User not found' });

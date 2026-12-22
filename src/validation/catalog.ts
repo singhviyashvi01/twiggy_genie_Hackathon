@@ -12,6 +12,7 @@ export const restaurantSearchSchema = z.object({
   price: numberQuery.int().min(1).max(4).optional(),
   budget: numberQuery.min(0).max(1_000_000).optional(),
   max_eta: numberQuery.int().min(1).max(1440).optional(),
+  query: z.string().trim().min(1).max(100).optional(),
   diet: z.enum(DIETS).optional(),
   min_spice: numberQuery.int().min(0).max(5).optional(),
 }).strict();

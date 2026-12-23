@@ -24,7 +24,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers: { 'content-type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init.headers || {}) },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.message || body.error || 'Something went wrong');
+  if (!response.ok) {
+    const details = Array.isArray(body.details)
+      ? body.details.map((detail: { path?: unknown; message?: unknown }) => {
+        const path = Array.isArray(detail.path) && detail.path.length > 0 ? `${detail.path.join('.')} ` : '';
+        return `${path}${String(detail.message || 'is invalid')}`;
+      }).join('; ')
+      : '';
+    throw new Error(details ? `${body.message || body.error || 'Request failed'}: ${details}` : (body.message || body.error || 'Something went wrong'));
+  }
   return body as T;
 }
 
@@ -48,5 +56,5 @@ export const api = {
   track: (id: string) => request<{ order: Order }>(`/api/orders/${id}`),
   cancel: (id: string) => request<{ order: Order }>(`/api/orders/${id}/cancel`, { method: 'POST', body: '{}' }),
   simulate: (id: string) => request<{ order: Order }>(`/api/orders/${id}/simulate`, { method: 'POST', body: '{}' }),
-  chat: (message: string, conversationId?: string, signal?: AbortSignal) => request<{ conversationId: string; reply: string; activities: Array<{ tool: string; ok: boolean }>; toolResults: ToolResult[] }>('/api/agent/chat', { method: 'POST', body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}) }), signal }),
+  chat: (message: string, conversationId?: string, signal?: AbortSignal) => request<{ conversationId: string; reply: string; activities: Array<{ tool: string; ok: boolean }>; toolResults: ToolResult[]; user?: User }>('/api/agent/chat', { method: 'POST', body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}) }), signal }),
 };

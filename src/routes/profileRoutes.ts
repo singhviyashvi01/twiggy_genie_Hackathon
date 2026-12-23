@@ -10,6 +10,7 @@ export const profileRouter = Router();
 profileRouter.use(requireBearerAuth);
 
 profileRouter.get('/', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
   res.json({ user: _req.user });
 });
 
@@ -35,12 +36,21 @@ profileRouter.patch('/', async (req, res, next) => {
     if (input.address !== undefined) {
       updates.address = input.address === null ? null : await resolveDeliveryAddress(input.address);
     }
-    const user = await User.findByIdAndUpdate(req.user!.id, { $set: updates }, { returnDocument: 'after', runValidators: true });
-    if (!user) {
+    const updated = await User.findByIdAndUpdate(req.user!.id, { $set: updates }, { returnDocument: 'after', runValidators: true });
+    if (!updated) {
       res.status(404).json({ error: 'NotFound', message: 'User not found' });
       return;
     }
-    res.json({ user: toAuthenticatedUser(user) });
+
+    // Read the committed document back before acknowledging success. This keeps
+    // chat, Profile and subsequent authenticated reads on the same source of truth.
+    const persisted = await User.findById(req.user!.id);
+    if (!persisted) {
+      res.status(404).json({ error: 'NotFound', message: 'User not found after update' });
+      return;
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json({ user: toAuthenticatedUser(persisted) });
   } catch (error) {
     next(error);
   }

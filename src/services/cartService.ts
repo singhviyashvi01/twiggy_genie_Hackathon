@@ -44,6 +44,7 @@ async function serializeCart(cart: CartDocument | null, user: AuthenticatedUser)
       unitPrice: dish.price,
       lineTotal: dish.price * item.quantity,
       prepMinutes: dish.prep_minutes,
+      spiceLevel: dish.spice_level,
     };
   });
   const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0);
@@ -101,4 +102,3 @@ export async function removeCartItem(user: AuthenticatedUser, dishId: string) {
   await cart.save();
   return serializeCart(cart, user);
 }
-

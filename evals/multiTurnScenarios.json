@@ -1,0 +1,13 @@
+[
+  {
+    "id": "order_lifecycle_search_to_place",
+    "profile": { "diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500 },
+    "turns": [
+      "Find the Rava Upma dish in Bengaluru under ₹500",
+      "Add the Rava Upma dish to my cart",
+      "Show my cart",
+      "Preview my order",
+      "yes"
+    ]
+  }
+]

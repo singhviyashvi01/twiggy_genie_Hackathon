@@ -30,6 +30,7 @@ const envSchema = z.object({
   LLM_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
   LLM_RETRY_BASE_MS: z.coerce.number().int().nonnegative().max(10_000).default(350),
   LLM_PRIMARY_COOLDOWN_MS: z.coerce.number().int().nonnegative().max(300_000).default(60_000),
+  LLM_QUOTA_COOLDOWN_MS: z.coerce.number().int().positive().max(86_400_000).default(3_600_000),
   // Ordered provider:model entries used after the Gemini primary. Keep this
   // configurable so model IDs can change without changing agent logic.
   // Comma-separated provider:model entries. Keep this empty by default so a

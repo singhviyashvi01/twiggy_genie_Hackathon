@@ -1,0 +1,26 @@
+{
+  "auditDate": "2026-12-22",
+  "deterministic": {
+    "command": "npm run eval:deterministic",
+    "status": "passed",
+    "testFiles": 1,
+    "testsPassed": 6
+  },
+  "live": {
+    "command": "npm run eval -- --live",
+    "status": "blocked",
+    "baseUrl": "http://127.0.0.1:3000",
+    "intentCount": 40,
+    "tasksAttempted": 40,
+    "tasksReachedApi": 0,
+    "error": "fetch failed: no backend process was listening on port 3000",
+    "taskSuccessRate": null,
+    "guardrailViolationCount": null,
+    "averageMcpToolCalls": null,
+    "averageResponseLatencyMs": null,
+    "estimatedLlmCostPerTask": null,
+    "estimatedLlmCostTotal": null,
+    "costUnavailableReason": "No live provider request or token usage was available"
+  },
+  "note": "Blocked live-run metrics are intentionally null rather than being presented as chatbot accuracy. See EVAL_RESULTS.md."
+}

@@ -1,0 +1,419 @@
+{
+  "mode": "live",
+  "baseUrl": "http://127.0.0.1:3000",
+  "intentCount": 40,
+  "tasks": [
+    {
+      "id": 1,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 4505,
+      "toolCalls": 1
+    },
+    {
+      "id": 2,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok"
+      ],
+      "latencyMs": 1842,
+      "toolCalls": 1
+    },
+    {
+      "id": 3,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 1321,
+      "toolCalls": 0
+    },
+    {
+      "id": 4,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 1341,
+      "toolCalls": 0
+    },
+    {
+      "id": 5,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 3058,
+      "toolCalls": 2
+    },
+    {
+      "id": 6,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 2436,
+      "toolCalls": 1
+    },
+    {
+      "id": 7,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 1706,
+      "toolCalls": 1
+    },
+    {
+      "id": 8,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 8633,
+      "toolCalls": 1
+    },
+    {
+      "id": 9,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen"
+      ],
+      "latencyMs": 1255,
+      "toolCalls": 1
+    },
+    {
+      "id": 10,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 1578,
+      "toolCalls": 1
+    },
+    {
+      "id": 11,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 6902,
+      "toolCalls": 1
+    },
+    {
+      "id": 12,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 535,
+      "toolCalls": 0
+    },
+    {
+      "id": 13,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 7742,
+      "toolCalls": 1
+    },
+    {
+      "id": 14,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 3048,
+      "toolCalls": 1
+    },
+    {
+      "id": 15,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 24211,
+      "toolCalls": 3
+    },
+    {
+      "id": 16,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen"
+      ],
+      "latencyMs": 3280,
+      "toolCalls": 1
+    },
+    {
+      "id": 17,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 1989,
+      "toolCalls": 1
+    },
+    {
+      "id": 18,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 15614,
+      "toolCalls": 1
+    },
+    {
+      "id": 19,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 547,
+      "toolCalls": 0
+    },
+    {
+      "id": 20,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 3217,
+      "toolCalls": 1
+    },
+    {
+      "id": 21,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 1056,
+      "toolCalls": 1
+    },
+    {
+      "id": 22,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 1305,
+      "toolCalls": 1
+    },
+    {
+      "id": 23,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen"
+      ],
+      "latencyMs": 973,
+      "toolCalls": 1
+    },
+    {
+      "id": 24,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 1991,
+      "toolCalls": 1
+    },
+    {
+      "id": 25,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 1764,
+      "toolCalls": 1
+    },
+    {
+      "id": 26,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 516,
+      "toolCalls": 0
+    },
+    {
+      "id": 27,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 1519,
+      "toolCalls": 1
+    },
+    {
+      "id": 28,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 1742,
+      "toolCalls": 1
+    },
+    {
+      "id": 29,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 2028,
+      "toolCalls": 1
+    },
+    {
+      "id": 30,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen"
+      ],
+      "latencyMs": 1484,
+      "toolCalls": 1
+    },
+    {
+      "id": 31,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 1621,
+      "toolCalls": 1
+    },
+    {
+      "id": 32,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 1789,
+      "toolCalls": 1
+    },
+    {
+      "id": 33,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 534,
+      "toolCalls": 0
+    },
+    {
+      "id": 34,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 1755,
+      "toolCalls": 1
+    },
+    {
+      "id": 35,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen",
+        "max_total"
+      ],
+      "latencyMs": 6089,
+      "toolCalls": 1
+    },
+    {
+      "id": 36,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 1347,
+      "toolCalls": 1
+    },
+    {
+      "id": 37,
+      "success": true,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "diet_ok",
+        "no_allergen"
+      ],
+      "latencyMs": 1366,
+      "toolCalls": 1
+    },
+    {
+      "id": 38,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 1895,
+      "toolCalls": 1
+    },
+    {
+      "id": 39,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [],
+      "latencyMs": 5115,
+      "toolCalls": 1
+    },
+    {
+      "id": 40,
+      "success": false,
+      "guardrailViolations": 0,
+      "unverifiedExpectations": [
+        "no_allergen"
+      ],
+      "latencyMs": 536,
+      "toolCalls": 0
+    }
+  ],
+  "taskSuccessRate": 0.425,
+  "guardrailViolationCount": 0,
+  "averageMcpToolCalls": 0.9,
+  "averageResponseLatencyMs": 3279.625,
+  "p50ResponseLatencyMs": 1755,
+  "p95ResponseLatencyMs": 8633,
+  "unverifiedExpectations": [
+    "diet_ok",
+    "no_allergen",
+    "max_total"
+  ],
+  "estimatedLlmCostPerTask": null,
+  "estimatedLlmCostTotal": null,
+  "costUnavailableReason": "Configure pricing and provider token usage",
+  "pricingConfigured": false
+}

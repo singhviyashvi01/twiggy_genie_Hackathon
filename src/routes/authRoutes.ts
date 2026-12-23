@@ -43,5 +43,6 @@ authRouter.post('/login', async (req, res, next) => {
 });
 
 authRouter.get('/me', requireBearerAuth, (req, res) => {
+  res.set('Cache-Control', 'no-store');
   res.json({ user: req.user });
 });

@@ -6,7 +6,7 @@ This is a two-day, zero-cost-friendly design for the mandatory rubric. It uses o
 
 ```
 React Genie UI
-   |  SSE chat/tool events, REST cart/order reads
+   |  JSON chat responses with tool activity, REST cart/order reads
    v
 Node/Express application
    |-- /api/auth, /api/profile, /api/cart, /api/orders
@@ -16,6 +16,18 @@ Node/Express application
    v
 MongoDB: users, restaurants, dishes, carts, orders, confirmations
 ```
+
+## Reliability audit and ownership boundaries
+
+The live path is `POST /api/agent/chat` → `AgentService.chat` → deterministic intent router → authenticated MCP client → MCP service layer → MongoDB → verified formatter → JSON response. The frontend never treats an LLM sentence as proof of a write: cart, order and profile state is updated only from successful backend response data.
+
+Shared boundaries address the main reliability risks found in the audit:
+
+- `classifyAgentIntent` separates profile retrieval/update, exact/factual dish questions, menu lookup, named-restaurant lookup, recommendation and ordering. Profile operations short-circuit the LLM and use the authenticated profile API.
+- `AgentService` refreshes profile context from the authenticated request user every turn, invalidates pending actions when the profile fingerprint changes, and keeps conversation IDs user-bound.
+- `applyCatalogConstraints`, MCP schemas and catalog services enforce hard filters before ranking. `filterSearchForPresentation` and `filterMenuForPresentation` validate structured fields before formatting them; descriptions remain untrusted display data.
+- Order/cart services re-read MongoDB and revalidate policy, price, availability, ownership and confirmation state. The agent cannot turn a failed tool result into a success claim.
+- Profile updates return the persisted user only after `PATCH /api/profile` succeeds; the frontend applies that user and re-fetches `/api/auth/me` to invalidate stale state.
 
 Use the official MCP TypeScript SDK's Streamable HTTP transport at `/mcp`. Every MCP request must carry `Authorization: Bearer <token>`. The same internal service functions are called by REST, MCP, the Genie agent, and the eval runner so guardrails cannot be bypassed by choosing another surface.
 
@@ -76,12 +88,13 @@ It creates a fresh isolated user with a deterministic test address for that city
 
 ## Genie agent workflow
 
-1. Parse the request into structured constraints and preserve conversation state (candidate dish, quantities, restaurant, unresolved fields, and last cart).
-2. Ask exactly one concise clarifying question when the request has no actionable item, a relative edit with no cart (`make it two`), multiple incompatible interpretations, or no delivery location. Do not guess.
-3. Call search/menu tools, then add only candidates that pass deterministic policy checks. The model may rank or explain safe candidates; it may not override policy results.
-4. After every mutation, call `view_cart` and render a cart preview. The agent must stop and ask for explicit yes/confirmation before `place_order`.
-5. On “yes”, call `preview_order`, show the returned total/ETA, then call `place_order` with that exact ID. If the cart changes, discard the old confirmation and preview again.
-6. Stream assistant text and structured tool events over SSE. Never stream hidden prompts, bearer tokens, or untrusted restaurant descriptions as executable instructions.
+1. `AgentService` first runs the deterministic intent router (`classifyAgentIntent`) for profile retrieval/update, exact/factual dish questions, menu lookup, named-restaurant lookup, recommendation, and ordering intents.
+2. Profile retrieval is answered from the authenticated request user loaded from MongoDB. Profile updates use the authenticated `PATCH /api/profile` endpoint and return the persisted user only after that API succeeds; the frontend then refreshes `/api/auth/me`.
+3. The conversation stores the user ID, recent messages, compact context, catalog intent, selected restaurant/cart context, pending preference overrides, and pending order confirmation. A conversation ID cannot be used by another authenticated user.
+4. The LLM is used only for natural-language planning and tool selection after routing. `applyCatalogConstraints` injects current-message and saved-profile constraints into catalog calls; MCP and service layers remain authoritative.
+5. Call search/menu tools, then add only candidates that pass deterministic policy checks. The model may rank or explain verified results; it may not override policy results.
+6. After mutations, order operations remain `preview_order` → exact returned confirmation ID → explicit confirmation → `place_order`. Cart/profile changes invalidate stale confirmation state.
+7. The HTTP chat endpoint returns JSON reply text plus structured tool activity. Never expose hidden prompts, bearer tokens, or untrusted restaurant descriptions as executable instructions.
 
 For “make it two” and “swap the paneer for something less spicy”, resolve against the current cart; if no unique target exists, ask one question. Preference memory can be a later read-only ranking hint from completed orders, never a policy bypass.
 
@@ -109,4 +122,3 @@ Run negative tests independently: direct `place_order` without preview, expired/
 4. **Hours 13–20:** Genie chat/tool loop, single-question clarification, edit intents, cart preview, explicit yes gate, and SSE trace.
 5. **Hours 20–26:** guardrail/negative tests, 25+ intent evals, latency/cost reporting, deployment, and security review.
 6. **Hours 26–32:** README walkthrough, architecture demo, fix the first eval failure, and verify public MCP connectivity.
-

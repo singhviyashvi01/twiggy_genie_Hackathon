@@ -6,7 +6,7 @@ export interface AgentMessage {
   content: string | null;
   tool_call_id?: string;
   name?: string;
-  tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
+  tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string; thought_signature?: string; thoughtSignature?: string } }>;
 }
 
 export interface AgentTool {
@@ -14,9 +14,18 @@ export interface AgentTool {
   function: { name: string; description?: string; parameters: unknown };
 }
 
+export interface ProviderAttempt {
+  provider?: string;
+  model?: string;
+  outcome: 'success' | 'unavailable' | 'cooldown';
+  reason?: string;
+}
+
 export interface AgentCompletion {
   message: AgentMessage;
   provider?: string;
+  model?: string;
+  providerAttempts?: ProviderAttempt[];
   usage?: AgentUsage;
 }
 
@@ -80,6 +89,15 @@ function cooldownForResponse(status: number, retryAfter: number | undefined): nu
   return retryAfter;
 }
 
+function quotaCooldownMs(detail: string | undefined, retryAfter: number | undefined): number | undefined {
+  if (!detail || !/(?:daily|free-models-per-day|quota|exceeded your current quota)/i.test(detail)) return undefined;
+  // A daily quota must not be probed again on every chat request. Keep the
+  // model out of the chain for the configured window while allowing another
+  // provider/model to serve the request.
+  const configured = env.LLM_QUOTA_COOLDOWN_MS;
+  return Math.max(retryAfter ?? 0, configured);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -122,6 +140,22 @@ function normalizeCompatibleToolCalls(message: AgentMessage, tools: AgentTool[])
   };
 }
 
+function openAiCompatibleMessages(messages: AgentMessage[]): AgentMessage[] {
+  // Gemini thought signatures belong to Gemini's native Part format. Do not
+  // leak that provider-specific metadata into Groq/OpenRouter chat requests;
+  // retain the tool name and arguments so fallback models keep the same
+  // conversation state without receiving an invalid message shape.
+  return messages.map((message) => message.tool_calls?.length
+    ? {
+      ...message,
+      tool_calls: message.tool_calls.map((call) => ({
+        ...call,
+        function: { name: call.function.name, arguments: call.function.arguments },
+      })),
+    }
+    : message);
+}
+
 export class OpenAiCompatibleProvider implements LlmProvider {
   readonly configured: boolean;
   readonly name: string = 'openai-compatible';
@@ -145,7 +179,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       throw new AppError(503, 'AgentUnavailable', 'The AI agent provider is not configured');
     }
     const deadline = Date.now() + this.timeoutMs;
-    const requestBody = JSON.stringify({ model: this.model, messages, tools, tool_choice: 'auto', max_tokens: this.maxOutputTokens });
+    const requestBody = JSON.stringify({ model: this.model, messages: openAiCompatibleMessages(messages), tools, tool_choice: 'auto', max_tokens: this.maxOutputTokens });
     for (let retryNumber = 0; ; retryNumber += 1) {
       const started = Date.now();
       const controller = new AbortController();
@@ -172,7 +206,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
             await sleep(delay);
             continue;
           }
-          throw providerError(response.status, detail, this.apiKey, cooldownForResponse(response.status, retryAfter));
+          throw providerError(response.status, detail, this.apiKey, quotaCooldownMs(detail, retryAfter) ?? cooldownForResponse(response.status, retryAfter));
         }
         const payload = await response.json() as { choices?: Array<{ message?: AgentMessage }>; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } };
         const message = payload.choices?.[0]?.message;
@@ -183,6 +217,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         return {
           message: normalizeCompatibleToolCalls(message, tools),
           provider: this.name,
+          model: this.model,
           usage: payload.usage ? {
             inputTokens: payload.usage.prompt_tokens,
             outputTokens: payload.usage.completion_tokens,
@@ -204,7 +239,9 @@ export class OpenAiCompatibleProvider implements LlmProvider {
 
 interface GeminiPart {
   text?: string;
-  functionCall?: { name?: string; args?: Record<string, unknown> };
+  thoughtSignature?: string;
+  thought_signature?: string;
+  functionCall?: { name?: string; args?: Record<string, unknown>; thoughtSignature?: string; thought_signature?: string };
   functionResponse?: { name: string; response: Record<string, unknown> };
 }
 
@@ -259,7 +296,11 @@ function geminiContents(messages: AgentMessage[]): { systemInstruction?: { parts
     for (const call of message.tool_calls ?? []) {
       let args: Record<string, unknown> = {};
       try { args = JSON.parse(call.function.arguments) as Record<string, unknown>; } catch { /* model output is validated by the agent loop */ }
-      parts.push({ functionCall: { name: call.function.name, args } });
+      const thoughtSignature = call.function.thought_signature ?? call.function.thoughtSignature;
+      // GenerateContent attaches this metadata to the Part, not to the
+      // nested functionCall object. SDKs commonly expose the same field as
+      // `thoughtSignature`; preserve it on the REST wire object unchanged.
+      parts.push({ functionCall: { name: call.function.name, args }, ...(thoughtSignature ? { thoughtSignature } : {}) });
     }
     if (parts.length) contents.push({ role, parts });
   }
@@ -330,20 +371,27 @@ export class GeminiProvider implements LlmProvider {
             await sleep(delay);
             continue;
           }
-          throw providerError(response.status, payload.error?.message, this.apiKey, cooldownForResponse(response.status, retryAfter));
+          throw providerError(response.status, payload.error?.message, this.apiKey, quotaCooldownMs(payload.error?.message, retryAfter) ?? cooldownForResponse(response.status, retryAfter));
         }
         const parts = payload.candidates?.[0]?.content?.parts ?? [];
         const text = parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join('') || null;
         const toolCalls = parts.flatMap((part, index) => part.functionCall?.name ? [{
           id: `gemini_call_${index}`,
           type: 'function' as const,
-          function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args ?? {}) },
+          function: {
+            name: part.functionCall.name,
+            arguments: JSON.stringify(part.functionCall.args ?? {}),
+            ...((part.functionCall.thoughtSignature ?? part.functionCall.thought_signature ?? part.thoughtSignature ?? part.thought_signature)
+              ? { thoughtSignature: part.functionCall.thoughtSignature ?? part.functionCall.thought_signature ?? part.thoughtSignature ?? part.thought_signature }
+              : {}),
+          },
         }] : []);
         if (text == null && toolCalls.length === 0) throw providerError(undefined, 'The model returned no usable response');
         logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
         return {
           message: { role: 'assistant', content: text, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
           provider: this.name,
+          model: this.model,
           usage: payload.usageMetadata ? {
             inputTokens: payload.usageMetadata.promptTokenCount,
             outputTokens: payload.usageMetadata.candidatesTokenCount,
@@ -415,17 +463,27 @@ export class FallbackLlmProvider implements LlmProvider {
   async complete(messages: AgentMessage[], tools: AgentTool[]): Promise<AgentCompletion> {
     let attempted = false;
     let lastError: unknown;
+    const providerAttempts: ProviderAttempt[] = [];
     for (let index = 0; index < this.providers.length; index += 1) {
       const provider = this.providers[index];
       if (!provider.configured) continue;
       attempted = true;
       const unavailableUntil = this.unavailableUntil.get(provider) ?? 0;
       if (Date.now() < unavailableUntil) {
+        providerAttempts.push({ provider: provider.name, model: provider.model, outcome: 'cooldown', reason: 'cooldown active' });
         logProviderEvent({ provider: provider.name, model: provider.model, fallback: this.providers[index + 1]?.name ?? null, fallbackModel: this.providers[index + 1]?.model, reason: 'cooldown active', cooldownMs: unavailableUntil - Date.now() });
         continue;
       }
       try {
-        return await provider.complete(messages, tools);
+        const completion = await provider.complete(messages, tools);
+        return {
+          ...completion,
+          providerAttempts: [
+            ...providerAttempts,
+            ...(completion.providerAttempts ?? []),
+            { provider: provider.name, model: provider.model, outcome: 'success' },
+          ],
+        };
       } catch (error) {
         lastError = error;
         if (!(error instanceof AppError) || error.code !== 'AgentUnavailable') throw error;
@@ -433,6 +491,12 @@ export class FallbackLlmProvider implements LlmProvider {
           ? error.cooldownMs
           : this.primaryCooldownMs;
         this.unavailableUntil.set(provider, Date.now() + cooldown);
+        providerAttempts.push({
+          provider: provider.name,
+          model: provider.model,
+          outcome: 'unavailable',
+          reason: error instanceof Error ? error.message.slice(0, 160) : 'provider unavailable',
+        });
         const next = this.providers[index + 1];
         logProviderEvent({
           provider: provider.name,

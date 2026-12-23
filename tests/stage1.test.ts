@@ -107,5 +107,48 @@ describe('bearer authentication', () => {
     expect(update.status).toBe(200);
     expect(update.body.user).toMatchObject({ diet: 'nonveg', defaultBudget: 1200, city: 'Pune' });
     expect(update.body.user.address).toMatchObject({ lat: 18.5204, lng: 73.8567 });
+
+    const freshRead = await request(app).get('/api/auth/me')
+      .set('Authorization', `Bearer ${signup.body.token}`);
+    expect(freshRead.status).toBe(200);
+    expect(freshRead.headers['cache-control']).toBe('no-store');
+    expect(freshRead.body.user).toMatchObject({
+      name: 'A User', city: 'Pune', diet: 'nonveg', allergens: [], defaultBudget: 1200,
+      address: { city: 'Pune', lat: 18.5204, lng: 73.8567 },
+    });
+
+    const persisted = await User.findById(freshRead.body.user.id).lean();
+    expect(persisted).toMatchObject({
+      name: 'A User', city: 'Pune', diet: 'nonveg', allergens: [], defaultBudget: 1200,
+      address: { city: 'Pune', lat: 18.5204, lng: 73.8567 },
+    });
+  });
+
+  it('accepts every editable profile field and preserves fields omitted by each partial update', async () => {
+    const signup = await request(app).post('/api/auth/signup').send({
+      email: 'all-fields@example.com', password: 'a-strong-password-123', name: 'Initial Name',
+      diet: 'veg', allergens: [], city: 'Pune', budget: 500,
+      address: { label: 'Home', line1: 'Initial address', city: 'Pune', lat: 18.5204, lng: 73.8567 },
+    });
+    const auth = { Authorization: `Bearer ${signup.body.token}` };
+    const updates = [
+      { name: 'Updated Name' },
+      { city: 'Mumbai' },
+      { diet: 'jain' },
+      { allergens: ['peanut', 'dairy'] },
+      { foodPreferences: ['South Indian', 'Desserts'] },
+      { budget: 300 },
+      { address: { label: 'Home', line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.086, lng: 72.908 } },
+    ];
+    for (const payload of updates) {
+      const response = await request(app).patch('/api/profile').set(auth).send(payload);
+      expect(response.status, JSON.stringify(payload)).toBe(200);
+    }
+    const fresh = await request(app).get('/api/auth/me').set(auth);
+    expect(fresh.body.user).toMatchObject({
+      name: 'Updated Name', city: 'Mumbai', diet: 'jain', allergens: ['peanut', 'dairy'],
+      foodPreferences: ['South Indian', 'Desserts'], defaultBudget: 300,
+      address: { line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.086, lng: 72.908 },
+    });
   });
 });

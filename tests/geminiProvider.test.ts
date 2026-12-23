@@ -75,6 +75,29 @@ describe('Gemini provider adapter', () => {
     expect(JSON.parse(completion.message.tool_calls?.[0].function.arguments ?? '{}')).toEqual({ city: 'Mumbai' });
   });
 
+  it('preserves Gemini thought signatures across the next tool turn', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ functionCall: {
+          name: 'search_restaurants', args: { city: 'Mumbai' }, thoughtSignature: 'sig-123',
+        } }] } }],
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Here are the verified results.' }] } }],
+      }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = new GeminiProvider('secret-test-key', 'gemini-3.8-flash', 'https://generativelanguage.googleapis.com/v1beta', 5000);
+    const first = await provider.complete([{ role: 'user', content: 'Find food in Mumbai' }], tools);
+    await provider.complete([
+      { role: 'user', content: 'Find food in Mumbai' },
+      first.message,
+      { role: 'tool', name: 'search_restaurants', tool_call_id: 'gemini_call_0', content: '{"restaurants":[]}' },
+    ], tools);
+    const secondBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    const modelParts = secondBody.contents.find((entry: any) => entry.role === 'model').parts;
+    expect(modelParts[0].thoughtSignature).toBe('sig-123');
+  });
+
   it('supports the legacy OpenAI base default without sending Gemini requests to OpenAI', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
       candidates: [{ content: { parts: [{ text: 'Hello from Gemini' }] } }],
@@ -146,6 +169,25 @@ describe('Gemini provider adapter', () => {
     expect(result.provider).toBe('groq');
   });
 
+  it('does not probe a daily-quota model again on the next request', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      error: { message: 'free-models-per-day quota exhausted' },
+    }), { status: 429 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const unavailable = new OpenRouterProvider('openrouter-test-key', 'free-model', 'https://openrouter.ai/api/v1', 5000, 0, 0);
+    const next = {
+      configured: true,
+      name: 'groq',
+      model: 'next-model',
+      complete: vi.fn(async () => ({ provider: 'groq', message: { role: 'assistant' as const, content: 'fallback response' } })),
+    };
+    const chain = new FallbackLlmProvider([unavailable, next]);
+    await chain.complete([{ role: 'user', content: 'Find food' }], []);
+    await chain.complete([{ role: 'user', content: 'Find more food' }], []);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(next.complete).toHaveBeenCalledTimes(2);
+  });
+
   it('aborts a Gemini request at the configured total timeout', async () => {
     let signal: AbortSignal | undefined;
     const fetchMock = vi.fn<typeof fetch>((_input, init) => new Promise<Response>((_resolve, reject) => {
@@ -173,6 +215,25 @@ describe('Gemini provider adapter', () => {
     expect(JSON.parse(String(init?.body)).max_tokens).toBeGreaterThan(0);
     expect(result.provider).toBe('groq');
     expect(result.message.tool_calls?.[0].function.name).toBe('search_restaurants');
+  });
+
+  it('strips Gemini-only thought signatures when falling back to Groq', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'Recovered on Groq.' } }],
+    }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = new GroqProvider('groq-test-key', 'openai/gpt-oss-20b', 'https://api.groq.com/openai/v1', 5000, 0, 0);
+    await provider.complete([
+      { role: 'user', content: 'Continue' },
+      {
+        role: 'assistant', content: null, tool_calls: [{
+          id: 'gemini-call', type: 'function',
+          function: { name: 'search_restaurants', arguments: '{"city":"Mumbai"}', thoughtSignature: 'gemini-only', thought_signature: 'gemini-only' },
+        }],
+      },
+    ], tools);
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body.messages[1].tool_calls[0].function).toEqual({ name: 'search_restaurants', arguments: '{"city":"Mumbai"}' });
   });
 
   it('does not retry a Groq model after HTTP 429 and advances to the next model', async () => {

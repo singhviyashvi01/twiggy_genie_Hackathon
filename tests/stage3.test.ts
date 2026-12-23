@@ -11,7 +11,7 @@ import { User } from '../src/models/User';
 import { loadAndValidateDataset, seedCatalog } from '../src/services/datasetService';
 import { calculateEta, haversineDistanceKm } from '../src/services/etaService';
 import { normalizeAllergens, validateDishPolicy } from '../src/services/policyService';
-import { dishNameMatches } from '../src/services/catalogService';
+import { diagnoseSearch, dishNameMatches, searchRestaurants } from '../src/services/catalogService';
 
 const app = createApp();
 let mongo: MongoMemoryServer;
@@ -114,6 +114,28 @@ describe('restaurant search and menu', () => {
     expect(response.body.restaurants).toEqual([]);
   });
 
+  it('resolves named restaurants before applying Jain menu filters', async () => {
+    const token = await tokenFor({ city: 'Bengaluru', diet: 'jain', budget: 500 });
+    const response = await request(app).get('/api/restaurants?city=Bengaluru&query=chaat%20hub%201&diet=jain&budget=500')
+      .set('Authorization', `Bearer ${token}`);
+    expect(response.status).toBe(200);
+    expect(response.body.restaurants).toHaveLength(1);
+    expect(response.body.restaurants[0].restaurant).toMatchObject({ id: 'R001', name: 'Chaat Hub 1' });
+    expect(response.body.restaurants[0].dishes.length).toBeGreaterThan(0);
+    expect(response.body.restaurants[0].dishes.every((dish: any) => dish.veg_type === 'veg' && dish.jain_friendly)).toBe(true);
+  });
+
+  it('answers an exact dish ID factually even when the saved Jain profile would exclude it from recommendations', async () => {
+    const profile = {
+      id: 'facts-profile', email: 'facts@example.com', city: 'Mumbai' as const,
+      diet: 'jain' as const, allergens: ['peanut'], defaultBudget: 100,
+    };
+    const matches = await searchRestaurants(profile, { factual: true, exact_dish_id: 'D0001', query: 'D0001' });
+    expect(matches).toHaveLength(1);
+    expect(matches[0].dishes).toHaveLength(1);
+    expect(matches[0].dishes[0]).toMatchObject({ id: 'D0001', price: 343, jain_friendly: false });
+  });
+
   it('filters closed restaurants by default and ranks open results', async () => {
     const token = await tokenWithAddress({ city: 'Mumbai' });
     const response = await request(app).get('/api/restaurants?city=Mumbai&open_only=true')
@@ -205,6 +227,42 @@ describe('restaurant search and menu', () => {
     expect(menu.body.dishes.length).toBeGreaterThan(0);
     expect(menu.body.dishes.every((dish: any) => dish.veg_type === 'veg' && dish.jain_friendly && dish.price <= 500)).toBe(true);
   });
+
+  it('keeps the current Jain, gluten-free, Mumbai ₹500 profile grounded and diagnoses a failed filter', async () => {
+    const profile = {
+      id: 'jain-gluten-profile', email: 'jain-gluten@example.com', city: 'Mumbai' as const,
+      diet: 'jain' as const, allergens: ['gluten'], defaultBudget: 500,
+    };
+    const matches = await searchRestaurants(profile, {
+      city: 'Mumbai', diet: 'jain', exclude_allergens: ['gluten'], budget: 500, open_only: true,
+    });
+    expect(matches.length).toBeGreaterThan(0);
+    expect(matches.every((result: any) => result.restaurant.city === 'Mumbai'
+      && result.dishes.every((dish: any) => dish.price <= 500 && dish.veg_type === 'veg'
+        && dish.jain_friendly && !dish.allergens.includes('gluten')))).toBe(true);
+
+    const diagnostics = await diagnoseSearch(profile, {
+      city: 'Mumbai', diet: 'jain', exclude_allergens: ['gluten'], budget: 500,
+      query: 'dish name that is not in the dataset', open_only: true,
+    });
+    expect(diagnostics).toEqual([{ code: 'NoCatalogMatch', message: expect.stringContaining('No database record') }]);
+  });
+
+  it.each(['Pune', 'Chennai', 'Bengaluru', 'Mumbai'])('diagnoses soy as the blocking constraint for Chinese food in %s', async (city) => {
+    const profile = {
+      id: `soy-${city}`, email: `soy-${city}@example.com`, city: city as any,
+      diet: 'veg' as const, allergens: ['soy'], defaultBudget: 1_000,
+    };
+    const results = await searchRestaurants(profile, {
+      city, cuisine: 'Chinese', diet: 'veg', exclude_allergens: ['soy'], budget: 1_000, open_only: true,
+    });
+    expect(results).toEqual([]);
+    const diagnostics = await diagnoseSearch(profile, {
+      city, cuisine: 'Chinese', diet: 'veg', exclude_allergens: ['soy'], budget: 1_000, open_only: true,
+    });
+    expect(diagnostics.some((diagnostic) => diagnostic.code === 'DietOrAllergenConflict'
+      && diagnostic.message.toLowerCase().includes('soy'))).toBe(true);
+  });
 });
 
 describe('cart routes and isolation', () => {
@@ -217,6 +275,7 @@ describe('cart routes and isolation', () => {
       .send({ dishId: 'D0001', quantity: 2 });
     expect(validAdd.status).toBe(201);
     expect(validAdd.body.cart.subtotal).toBe(686);
+    expect(validAdd.body.cart.items[0].spiceLevel).toEqual(expect.any(Number));
     const update = await request(app).patch('/api/cart/items/D0001').set('Authorization', `Bearer ${token}`)
       .send({ quantity: 3 });
     expect(update.status).toBe(200);

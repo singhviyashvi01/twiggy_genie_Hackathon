@@ -2,10 +2,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AppError } from '../errors/AppError';
 import { addCartItem, getCart, removeCartItem, updateCartItem } from '../services/cartService';
-import { findIncompatibleDishMatches, getRestaurantMenu, searchRestaurants } from '../services/catalogService';
+import { diagnoseSearch, findIncompatibleDishMatches, getRestaurantMenu, searchRestaurants } from '../services/catalogService';
 import { cancelOrder, getOrder, placeOrder, previewOrder } from '../services/orderService';
 import type { AuthenticatedUser } from '../types/domain';
 import { DIETS } from '../types/domain';
+import type { PreferenceOverride } from './preferenceOverride';
+import { normalizeAllergens } from '../services/policyService';
 
 type ToolResult = {
   content: [{ type: 'text'; text: string }];
@@ -36,7 +38,21 @@ function safely<T>(operation: (input: any) => Promise<T>): (input: any) => Promi
   };
 }
 
-export function createMcpServer(user: AuthenticatedUser): McpServer {
+export function createMcpServer(user: AuthenticatedUser, preferenceOverride?: PreferenceOverride): McpServer {
+  // Overrides are only accepted from the signed, short-lived agent header.
+  // Backend policy checks still run against this effective profile for every
+  // catalog and cart mutation; no tool can bypass policy validation.
+  const effectiveUser: AuthenticatedUser = preferenceOverride
+    ? {
+      ...user,
+      ...(preferenceOverride.diet ? { diet: preferenceOverride.diet } : {}),
+      ...(preferenceOverride.removeAllergens
+        ? { allergens: user.allergens.filter((allergen) => !preferenceOverride.removeAllergens!.includes(normalizeAllergens([allergen])[0])) }
+        : {}),
+      ...(preferenceOverride.budget !== undefined ? { defaultBudget: preferenceOverride.budget } : {}),
+    }
+    : user;
+  user = effectiveUser;
   const server = new McpServer({ name: 'twiggy-genie', version: '5.0.0' });
   const diet = z.enum(DIETS);
 
@@ -46,15 +62,21 @@ export function createMcpServer(user: AuthenticatedUser): McpServer {
     inputSchema: z.object({
       city: z.string().trim().min(1).max(80).optional(), cuisine: z.string().trim().min(1).max(80).optional(),
       query: z.string().trim().min(1).max(100).optional(),
+      factual: z.boolean().optional(), exact_dish_id: z.string().regex(/^D\d{4}$/i).optional(),
       min_rating: z.number().finite().min(0).max(5).optional(), max_eta_minutes: z.number().int().min(1).max(1440).optional(),
       max_price: z.number().finite().min(0).max(1_000_000).optional(), min_spice: z.number().int().min(0).max(5).optional(), max_spice: z.number().int().min(0).max(5).optional(),
       diet: diet.optional(), exclude_allergens: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).max(20)]).optional(),
       open_only: z.boolean().optional(),
     }).strict(),
-  }, safely(async ({ max_eta_minutes, max_price, query, ...filters }) => ({
-    restaurants: await searchRestaurants(user, { ...filters, query, max_eta: max_eta_minutes, budget: max_price }),
-    ...(query ? { incompatible_dishes: await findIncompatibleDishMatches(user, query, filters) } : {}),
-  })));
+  }, safely(async ({ max_eta_minutes, max_price, query, factual, exact_dish_id, ...filters }) => {
+    const searchFilters = { ...filters, query, factual, exact_dish_id, max_eta: max_eta_minutes, budget: max_price };
+    const restaurants = await searchRestaurants(user, searchFilters);
+    return {
+      restaurants,
+      ...(restaurants.length === 0 ? { diagnostics: await diagnoseSearch(user, searchFilters) } : {}),
+      ...(query ? { incompatible_dishes: await findIncompatibleDishMatches(user, query, filters) } : {}),
+    };
+  }));
 
   server.registerTool('get_menu', {
     title: 'Get restaurant menu',

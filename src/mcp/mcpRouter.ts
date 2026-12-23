@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { authenticateBearerHeader } from '../middleware/auth';
 import { createMcpServer } from './mcpServer';
+import { verifyPreferenceOverrideToken } from './preferenceOverride';
 
 interface McpSession {
   userId: string;
@@ -47,7 +48,13 @@ export function createMcpRouter(): Router {
       transport.onclose = () => {
         if (transport.sessionId) sessions.delete(transport.sessionId);
       };
-      const server = createMcpServer(user);
+      const overrideHeader = req.header('x-twiggy-preference-override');
+      const preferenceOverride = verifyPreferenceOverrideToken(overrideHeader, user.id);
+      if (overrideHeader && !preferenceOverride) {
+        res.status(403).json({ error: 'Forbidden', message: 'Invalid or expired preference override' });
+        return;
+      }
+      const server = createMcpServer(user, preferenceOverride ?? undefined);
       await server.connect(transport);
     }
 

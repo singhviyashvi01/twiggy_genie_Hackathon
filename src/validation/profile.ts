@@ -41,4 +41,15 @@ export const loginSchema = z.object({
   password: z.string().min(1).max(128),
 }).strict();
 
-export const updateProfileSchema = profileFieldsSchema.partial().strict();
+// Do not derive this from profileFieldsSchema.partial(): the signup defaults for
+// allergens and foodPreferences would turn omitted PATCH fields into [] and
+// overwrite values during a one-field chat update.
+export const updateProfileSchema = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  city: citySchema.optional(),
+  diet: z.enum(DIETS).optional(),
+  allergens: z.array(z.string().trim().min(1).max(40)).max(30).optional(),
+  foodPreferences: z.array(z.enum(FOOD_PREFERENCES)).max(8).optional(),
+  budget: z.number().finite().min(0).max(1_000_000).optional(),
+  address: addressSchema.nullable().optional(),
+}).strict();

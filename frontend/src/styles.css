@@ -20,3 +20,21 @@
 .address-suggestions button { border: 0; border-bottom: 1px solid var(--line); padding: .75rem .85rem; color: var(--ink); background: white; text-align: left; font-size: .78rem; }
 .address-suggestions button:last-child { border-bottom: 0; }
 .address-suggestions button:hover, .address-suggestions button:focus { background: #f5f9e9; outline: none; }
+.chat-profile-form { display: grid; gap: 12px; min-width: min(360px, 100%); }
+.chat-profile-form .chips { margin-top: 0; }
+
+/* Keep Genie within the viewport; only the transcript scrolls. */
+.chat-layout { width: min(1080px, 100%); height: calc(100vh - 155px); min-height: 520px; overflow: hidden; }
+.chat-main { min-height: 0; display: flex; flex-direction: column; }
+.chat-intro { flex: 0 0 auto; }
+.chat-thread { min-height: 0; flex: 1 1 auto; overflow-y: auto; padding: 4px 12px 18px 0; margin-top: 28px; scrollbar-gutter: stable; }
+.chat-composer { flex: 0 0 auto; margin-top: 12px; }
+@media (max-width: 900px) {
+  .chat-layout { height: calc(100vh - 120px); min-height: 460px; }
+}
+.content-chat { height: calc(100vh - 76px); box-sizing: border-box; padding-top: 28px; padding-bottom: 20px; overflow: hidden; }
+.content-chat > div { height: 100%; min-height: 0; }
+.content-chat .chat-layout { height: 100%; min-height: 0; }
+@media (max-width: 620px) {
+  .content-chat { height: calc(100vh - 65px); padding-top: 18px; padding-bottom: 84px; }
+}

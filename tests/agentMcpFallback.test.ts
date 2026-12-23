@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
-import { AgentService, applyCatalogConstraints, explicitBudgetFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, rankSearchResults } from '../src/agent/agentService';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, isContextualCatalogFollowUp, isLessSpicyRequest, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, rankSearchResults } from '../src/agent/agentService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
 describe('agent MCP availability boundary', () => {
+  afterEach(() => vi.unstubAllGlobals());
   it('formats filtered Chaat Hub 1 menu fields from the dataset without LLM-owned values', () => {
     const dishes = JSON.parse(readFileSync('dataset/dishes.json', 'utf8'))
       .filter((dish: { restaurant_id: string; id: string }) => dish.restaurant_id === 'R001'
@@ -55,7 +56,7 @@ describe('agent MCP availability boundary', () => {
       eta: { etaMinutes: null },
       dishes: [{ id: 'D0009', name: 'Rava Upma (Regular)', price: 228, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
     }] });
-    expect(output).toContain('Rava Upma (Regular) (ID: D0009) ₹228');
+    expect(output).toContain('- Rava Upma (Regular) — ₹228 (ID: D0009)');
   });
 
   it('ranks verified results according to dish, restaurant, and two-level intent', () => {
@@ -73,6 +74,118 @@ describe('agent MCP availability boundary', () => {
     expect(rankSearchResults(results, 'highest-rated restaurant')[0].restaurant.id).toBe('restaurant-b');
     expect(rankSearchResults(results, 'highest-rated dish at the best-rated restaurant')[0].restaurant.id).toBe('restaurant-b');
     expect(formatAuthoritativeSearch({ restaurants: results }, false, 'best food')).toContain('restaurant rating first');
+  });
+
+  it('applies price, ETA, and multi-criterion ranking in the order stated by the user', () => {
+    const results = [
+      {
+        restaurant: { id: 'expensive', name: 'Expensive', city: 'Mumbai', cuisine: 'Indian', rating: 4.9, is_open: true, price_band: 3 },
+        eta: { etaMinutes: 35 },
+        dishes: [{ id: 'expensive-dish', name: 'Expensive dish', price: 400, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
+      },
+      {
+        restaurant: { id: 'cheap', name: 'Cheap', city: 'Mumbai', cuisine: 'Indian', rating: 4.5, is_open: true, price_band: 1 },
+        eta: { etaMinutes: 20 },
+        dishes: [{ id: 'cheap-dish', name: 'Cheap dish', price: 100, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.1 }],
+      },
+    ] as any;
+    expect(rankSearchResults(results, 'cheapest food')[0].restaurant.id).toBe('cheap');
+    expect(rankSearchResults(results, 'fastest delivery')[0].restaurant.id).toBe('cheap');
+    expect(rankSearchResults(results, 'best-rated and cheap food')[0].restaurant.id).toBe('expensive');
+    expect(rankSearchResults(results, 'cheap and highest-rated food')[0].restaurant.id).toBe('cheap');
+  });
+
+  it('formats a bounded, conversational dish shortlist with database-backed reasons', () => {
+    const output = formatAuthoritativeSearch({ restaurants: [{
+      restaurant: { id: 'R001', name: 'Chaat Hub 1', city: 'Mumbai', cuisine: 'South Indian', rating: 4.7, is_open: true, price_band: 2 },
+      dishes: [{ id: 'D0009', name: 'Rava Upma (Regular)', price: 228, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
+    }] }, false, 'cheapest vegetarian food under ₹300', {
+      id: 'u', email: 'u@example.com', city: 'Mumbai', diet: 'veg', allergens: [], defaultBudget: 500,
+    });
+    expect(output).toContain('- Rava Upma (Regular) — ₹228');
+    expect(output).toContain('Chaat Hub 1 (ID: R001) · Rating 4.7/5');
+    expect(output).toContain('Reason:');
+    expect(output).not.toContain('description');
+  });
+
+  it('explains verified constraint blockers and keeps true zero-result searches distinct', () => {
+    const blocked = formatAuthoritativeSearch({
+      restaurants: [],
+      diagnostics: [{ code: 'MissingDeliveryAddress', message: 'A saved delivery address with valid coordinates is required for ETA' }],
+    });
+    expect(blocked).toContain('database candidates');
+    expect(blocked).toContain('Select and save a delivery address');
+    expect(formatAuthoritativeSearch({
+      restaurants: [], diagnostics: [{ code: 'NoCatalogMatch', message: 'No database record matched the requested dish and catalog filters' }],
+    })).toBe('No matching restaurants were returned by the database.');
+  });
+
+  it('asks one clarification question for vague search intent instead of claiming no results', () => {
+    const user = { id: 'vague-user', email: 'vague@example.com', city: 'Mumbai', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
+    expect(isVagueSearchIntent('Find me some food')).toBe(true);
+    expect(isVagueSearchIntent('Find me some food', user)).toBe(true);
+    expect(isVagueSearchIntent('Find me some food', { city: '' }, 'Find food in Mumbai')).toBe(true);
+    expect(formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'NoCatalogMatch', message: 'No database record matched' }] }, false, 'Find me some food', { ...user, city: '' }))
+      .toBe('What should I optimize for first—city, cuisine, diet/allergens, budget, or delivery time?');
+  });
+
+  it('explains missing profile data and constraint-specific search failures', () => {
+    const incompleteUser = { id: 'incomplete-user', email: 'incomplete@example.com', city: '', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
+    expect(formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'MissingProfileInformation', message: 'I need your city before I can filter food safely.' }] }, false, 'Find food', incompleteUser))
+      .toContain('Please provide only that information');
+
+    const cuisine = formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'CuisineRestriction', message: 'No Seafood restaurants matched in Mumbai.' }] }, false, 'Find seafood', incompleteUser);
+    expect(cuisine).toContain('Try another cuisine or city');
+    expect(cuisine).not.toContain('No matching restaurants were returned');
+
+    const spice = formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'SpiceRestriction', message: 'Dish has spice level 2, below the requested minimum of 4' }] }, false, 'Find very spicy food', incompleteUser);
+    expect(spice).toContain('Relax the spice requirement');
+  });
+
+  it('describes a genuine zero-result search as a complete database search', () => {
+    const user = { id: 'zero-user', email: 'zero@example.com', city: 'Mumbai', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
+    const output = formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'NoCatalogMatch', message: 'No database record matched the requested dish and catalog filters' }] }, false, 'Find purple ramen', user);
+    expect(output).toContain('searched the complete verified catalog');
+    expect(output).toContain('relaxing one constraint');
+  });
+
+  it('applies the current Jain, gluten-free, Mumbai and ₹500 profile without inventing optional filters', () => {
+    const profile = { id: 'jain-gluten-user', email: 'jain-gluten@example.com', city: 'Mumbai', diet: 'jain' as const, allergens: ['gluten'], defaultBudget: 500 };
+    expect(applyCatalogConstraints('search_restaurants', {}, 'Find me food', profile)).toMatchObject({
+      city: 'Mumbai', diet: 'jain', exclude_allergens: ['gluten'], max_price: 500,
+    });
+    const withoutOptionalFields = applyCatalogConstraints('search_restaurants', {}, 'Find food', {
+      ...profile, city: '', diet: undefined as never, allergens: [], defaultBudget: undefined as never,
+    });
+    expect(withoutOptionalFields).not.toHaveProperty('city');
+    expect(withoutOptionalFields).not.toHaveProperty('diet');
+    expect(withoutOptionalFields).not.toHaveProperty('exclude_allergens');
+    expect(withoutOptionalFields).not.toHaveProperty('max_price');
+  });
+
+  it('enforces a strictly lower spice level for swap recommendations', () => {
+    const user = { id: 'swap-user', email: 'swap@example.com', city: 'Mumbai', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
+    expect(isLessSpicyRequest('Swap this for something less spicy')).toBe(true);
+    expect(applyCatalogConstraints('search_restaurants', {}, 'Swap this for something less spicy', user, 4).max_spice).toBe(3);
+    expect(applyCatalogConstraints('get_menu', {}, 'Make it milder', user, 1).max_spice).toBe(0);
+    expect(formatAuthoritativeSearch({ restaurants: [] }, false, 'Swap this for something less spicy', user))
+      .toContain('No less-spicy alternative is available');
+    expect(formatAuthoritativeMenu({ restaurant: { name: 'Test' }, dishes: [] }, false, 'Make it milder'))
+      .toContain('No less-spicy alternative is available');
+  });
+
+  it('clarifies vague search before invoking the provider or MCP', async () => {
+    const provider: LlmProvider = {
+      configured: true,
+      complete: async () => { throw new Error('provider should not be called'); },
+    };
+    const service = new AgentService(provider);
+    const reply = await service.chat({
+      id: 'vague-agent-user', email: 'vague-agent@example.com', city: '', diet: 'jain', allergens: ['gluten'], defaultBudget: 500,
+    }, 'http://127.0.0.1:1/mcp', 'not-used', 'Find me something good');
+    expect(reply.provider).toBe('deterministic');
+    expect(reply.activities).toEqual([]);
+    expect(reply.reply).toContain('What should I optimize for first');
   });
 
   it('keeps text-only MCP JSON responses authoritative', () => {
@@ -123,6 +236,42 @@ describe('agent MCP availability boundary', () => {
     expect(explicitBudgetFromMessage('Find dinner')).toBeUndefined();
   });
 
+  it('preserves per-item and combined budgets for multi-dish requests', () => {
+    expect(multiDishConstraintsFromMessage('Find two dishes, each under ₹300, combined budget ₹500')).toEqual({
+      quantity: 2, perItemBudget: 300, perItemStrict: true, combinedBudget: 500,
+    });
+    const output = formatAuthoritativeSearch({
+      restaurants: [{
+        restaurant: { id: 'R001', name: 'Verified', city: 'Mumbai', cuisine: 'South Indian', rating: 4.5, is_open: true, price_band: 2 },
+        dishes: [
+          { id: 'D1', name: 'One', price: 299, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 1, prep_minutes: 10, rating: 4 },
+          { id: 'D2', name: 'Two', price: 200, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 1, prep_minutes: 10, rating: 4 },
+        ],
+      }],
+      combinations: [{ restaurantId: 'R001', restaurantName: 'Verified', items: [
+        { dishId: 'D1', name: 'One', quantity: 1, unitPrice: 299, lineTotal: 299 },
+        { dishId: 'D2', name: 'Two', quantity: 1, unitPrice: 200, lineTotal: 200 },
+      ], total: 499 }],
+    }, false, 'Find two dishes, each under ₹300, combined budget ₹500');
+    expect(output).toContain('quantity 1');
+    expect(output).toContain('One (ID: D1) — ₹299');
+    expect(output).toContain('Two (ID: D2) — ₹200');
+    expect(output).toContain('combined total ₹499');
+  });
+
+  it('calculates and formats combinations from verified restaurant dishes when MCP omits a precomputed list', () => {
+    const output = formatAuthoritativeSearch({ restaurants: [{
+      restaurant: { id: 'R001', name: 'Verified', city: 'Mumbai', cuisine: 'South Indian', rating: 4.5, is_open: true, price_band: 2 },
+      dishes: [
+        { id: 'D1', name: 'One', price: 299, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 1, prep_minutes: 10, rating: 4 },
+        { id: 'D2', name: 'Two', price: 200, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 1, prep_minutes: 10, rating: 4 },
+      ],
+    }] }, false, 'Find two dishes, each under ₹300, combined budget ₹500');
+    expect(output).toContain('One (ID: D1) — ₹299');
+    expect(output).toContain('Two (ID: D2) — ₹200');
+    expect(output).toContain('combined total ₹499');
+  });
+
   it('extracts an ETA limit without confusing a rupee budget for minutes', () => {
     expect(explicitEtaLimitFromMessage('Find food under ₹300')).toBeUndefined();
     expect(explicitEtaLimitFromMessage('Find Jain food that arrives within 30 minutes')).toBe(30);
@@ -135,6 +284,15 @@ describe('agent MCP availability boundary', () => {
     expect(explicitDishQueryFromMessage('Find Mysore Masala Dosa under ₹400')).toBe('Mysore Masala Dosa');
     expect(explicitDishQueryFromMessage('Show me the dish called Mysore Masala Dosa')).toBe('Mysore Masala Dosa');
     expect(explicitDishQueryFromMessage('Find me something spicy under ₹300')).toBeUndefined();
+  });
+
+  it('routes exact IDs and factual price/allergen questions without recommendation filters', () => {
+    const user = { id: 'facts-user', email: 'facts@example.com', city: 'Mumbai', diet: 'jain' as const, allergens: ['peanut'], defaultBudget: 100 };
+    expect(explicitDishIdFromMessage('What is the price and allergen list for D0001?')).toBe('D0001');
+    expect(classifyAgentIntent('What is the price and allergen list for D0001?')).toBe('exact_dish_lookup');
+    expect(applyCatalogConstraints('search_restaurants', {}, 'What is the price and allergen list for D0001?', user)).toEqual({
+      factual: true, exact_dish_id: 'D0001', query: 'D0001',
+    });
   });
 
   it('explains a database dish conflict instead of substituting an unrelated dish', () => {
@@ -175,6 +333,59 @@ describe('agent MCP availability boundary', () => {
     expect(applyCatalogConstraints('search_restaurants', {}, 'Find mild vegetarian food under ₹250', user))
       .toMatchObject({ diet: 'veg', max_price: 250, max_spice: 2 });
   });
+
+  it('keeps egg dish names separate from explicit eggetarian diet requests', () => {
+    const user = {
+      id: 'egg-allergy-user', email: 'egg@example.com', city: 'Chennai', diet: 'nonveg' as const,
+      allergens: ['egg'], defaultBudget: 500,
+    };
+    expect(applyCatalogConstraints('search_restaurants', { query: 'egg fried rice' }, 'egg fried rice please', user))
+      .toMatchObject({ diet: 'nonveg', exclude_allergens: ['egg'], query: 'egg fried rice' });
+    expect(applyCatalogConstraints('search_restaurants', {}, 'I follow an eggetarian diet and want fried rice', user))
+      .toMatchObject({ diet: 'eggetarian' });
+  });
+
+  it('extracts bare under-budget values without mistaking ETA minutes for budget', () => {
+    expect(explicitBudgetFromMessage('a vegetarian dinner under 350')).toBe(350);
+    expect(explicitBudgetFromMessage('arrive within 30 minutes')).toBeUndefined();
+  });
+
+  it('carries constraint-only follow-ups while allowing the latest city and budget to win', () => {
+    expect(isContextualCatalogFollowUp('under ₹300')).toBe(true);
+    expect(isContextualCatalogFollowUp('in Bengaluru')).toBe(true);
+    const merged = mergeCatalogRequest('Find Jain food in Mumbai', 'in Bengaluru under ₹300');
+    expect(applyCatalogConstraints('search_restaurants', {}, merged, {
+      id: 'context-user', email: 'context@example.com', city: 'Mumbai', diet: 'veg', allergens: [], defaultBudget: 500,
+    })).toMatchObject({ city: 'Bengaluru', diet: 'jain', max_price: 300 });
+  });
+
+  it('treats an unconstrained meal request as clarification-worthy while preserving specific meal searches', () => {
+    expect(isVagueSearchIntent('I want lunch')).toBe(true);
+    expect(isVagueSearchIntent('Find a Jain lunch')).toBe(false);
+  });
+
+  it('does not use cuisine or soft preference words as dish-name queries', () => {
+    const user = {
+      id: 'cuisine-user', email: 'cuisine@example.com', city: 'Pune', diet: 'veg' as const,
+      allergens: ['soy'], defaultBudget: 500,
+    };
+    expect(applyCatalogConstraints('search_restaurants', { query: 'Chinese' }, 'Chinese food, I am allergic to soy', user))
+      .not.toHaveProperty('query');
+    expect(applyCatalogConstraints('search_restaurants', { query: 'light lunch' }, 'get me a light Jain lunch', {
+      ...user, city: 'Mumbai', diet: 'jain', allergens: [],
+    })).not.toHaveProperty('query');
+  });
+
+  it('explains an allergen conflict when cuisine matches but every dish is incompatible', () => {
+    const output = formatAuthoritativeSearch({
+      restaurants: [],
+      diagnostics: [{ code: 'DietOrAllergenConflict', message: 'Dish contains an excluded allergen: soy' }],
+    }, false, 'Chinese food, I am allergic to soy', {
+      id: 'soy-user', email: 'soy@example.com', city: 'Pune', diet: 'veg', allergens: ['soy'], defaultBudget: 500,
+    });
+    expect(output).toContain('soy');
+    expect(output).toContain('Update the diet/allergen profile or ask for compatible alternatives');
+  });
   it('answers ordinary conversation when MCP is unavailable without inventing food facts', async () => {
     let toolCount = -1;
     const conversationalProvider: LlmProvider = {
@@ -211,5 +422,105 @@ describe('agent MCP availability boundary', () => {
     }, 'http://127.0.0.1:1/mcp', 'not-used', 'Find dinner', first.conversationId);
     expect(seen[0]).toContain('"diet":"veg"');
     expect(seen[1]).toContain('"diet":"jain"');
+  });
+
+  it('answers profile questions from the current authenticated profile, including missing fields', () => {
+    const user = {
+      id: 'profile-facts-user', email: 'facts@example.com', name: 'Yash', city: 'Mumbai', diet: 'jain' as const,
+      allergens: ['peanut'], foodPreferences: ['South Indian' as const], defaultBudget: 500,
+      address: { label: 'Home', line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.08, lng: 72.91 },
+    };
+    expect(profileFactFieldsFromMessage('What is my saved address and budget?')).toEqual(['address', 'budget']);
+    expect(profileFactFieldsFromMessage('my budget?')).toEqual(['budget']);
+    expect(formatProfileFacts(user, ['name', 'address', 'city', 'diet', 'allergens', 'budget', 'foodPreferences']))
+      .toContain('Your saved delivery address is Ghatkopar East, Mumbai.');
+    expect(formatProfileFacts(user, ['diet', 'budget'])).toContain('Diet: jain.');
+    expect(formatProfileFacts({ ...user, name: undefined, address: undefined, foodPreferences: [] }, ['name', 'address', 'foodPreferences']))
+      .toContain('Name: not saved.');
+    expect(formatProfileFacts({ ...user, name: undefined, address: undefined, foodPreferences: [] }, ['name', 'address', 'foodPreferences']))
+      .toContain('Your delivery address is not saved.');
+  });
+
+  it('answers profile questions without an LLM provider and uses the latest request user', async () => {
+    const service = new AgentService({ configured: false, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const reply = await service.chat({
+      id: 'profile-live-user', email: 'live@example.com', city: 'Bengaluru', diet: 'veg', allergens: [], defaultBudget: 300,
+    }, 'http://127.0.0.1:1/mcp', 'not-used', 'What is my city and budget?');
+    expect(reply.provider).toBe('deterministic');
+    expect(reply.reply).toContain('City: Bengaluru.');
+    expect(reply.reply).toContain('Default budget: ₹300.');
+  });
+
+  it('recognizes supported profile updates without letting the model claim persistence', () => {
+    expect(classifyAgentIntent('Change my budget to ₹300')).toBe('profile_update');
+    expect(classifyAgentIntent('What is my saved diet?')).toBe('profile_retrieval');
+    expect(classifyAgentIntent('Show me the menu for Chaat Hub 1')).toBe('menu_lookup');
+    expect(classifyAgentIntent('Change my cart quantity')).toBe('ordering');
+    expect(profileUpdateFromMessage('Change my diet to Jain')?.payload).toEqual({ diet: 'jain' });
+    expect(profileUpdateFromMessage('update my diet from Jain to veg')?.payload).toEqual({ diet: 'veg' });
+    expect(profileUpdateFromMessage('update diet in my profile to Jain')?.payload).toEqual({ diet: 'jain' });
+    expect(profileUpdateFromMessage('set my city to Mumbai')?.payload).toEqual({ city: 'Mumbai' });
+    expect(profileUpdateFromMessage('set city in my profile to Mumbai')?.payload).toEqual({ city: 'Mumbai' });
+    expect(profileUpdateFromMessage('update my budget to ₹750')?.payload).toEqual({ budget: 750 });
+    expect(profileUpdateFromMessage('update my budget in profile from 500 to 800')?.payload).toEqual({ budget: 800 });
+    expect(profileUpdateFromMessage('set my default budget from ₹500 to ₹800')?.payload).toEqual({ budget: 800 });
+    expect(profileUpdateFromMessage('save my allergies to peanuts and dairy')?.payload).toEqual({ allergens: ['peanut', 'dairy'] });
+    expect(profileUpdateFromMessage('save allergies in my profile to peanuts and tree nut')?.payload).toEqual({ allergens: ['peanut', 'tree_nut'] });
+    expect(profileUpdateFromMessage('update my food preferences to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
+    expect(profileUpdateFromMessage('update food preferences in my profile to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
+    expect(profileUpdateFromMessage('change my name in profile to Twiggy User')?.payload).toEqual({ name: 'Twiggy User' });
+    expect(profileUpdateFromMessage('change my address to Ghatkopar East, Mumbai lat 19.08 lng 72.91')?.payload).toEqual({
+      address: { label: 'Home', line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.08, lng: 72.91 },
+    });
+    expect(profileUpdateFromMessage('Find food within my budget')).toBeUndefined();
+  });
+
+  it('persists a chat budget update through the authenticated profile API and returns its saved value', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.method).toBe('PATCH');
+      expect(init?.headers).toMatchObject({ Authorization: 'Bearer session-token' });
+      expect(JSON.parse(String(init?.body))).toEqual({ budget: 300 });
+      return new Response(JSON.stringify({ user: {
+        id: 'profile-update-user', email: 'profile-update@example.com', city: 'Mumbai', diet: 'veg', allergens: [],
+        foodPreferences: [], defaultBudget: 300,
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new AgentService({ configured: false, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const reply = await service.chat({
+      id: 'profile-update-user', email: 'profile-update@example.com', city: 'Mumbai', diet: 'veg', allergens: [], defaultBudget: 500,
+    }, 'http://twiggy.test/mcp', 'session-token', 'Change my budget to ₹300');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(reply.user?.defaultBudget).toBe(300);
+    expect(reply.reply).toContain('₹300');
+  });
+
+  it('sends every supported chat profile update to the authenticated PATCH endpoint', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => new Response(JSON.stringify({ user: {
+      id: 'profile-all-user', email: 'profile-all@example.com', name: 'Twiggy User', city: 'Mumbai', diet: 'jain',
+      allergens: ['peanut', 'dairy'], foodPreferences: ['Desserts'], defaultBudget: 800,
+      address: { label: 'Home', line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.086, lng: 72.908 },
+    } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new AgentService({ configured: false, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const user = {
+      id: 'profile-all-user', email: 'profile-all@example.com', city: 'Mumbai' as const, diet: 'veg' as const,
+      allergens: [], foodPreferences: [], defaultBudget: 500,
+    };
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['change my name to Twiggy User', { name: 'Twiggy User' }],
+      ['change my city to Mumbai', { city: 'Mumbai' }],
+      ['change my diet to Jain', { diet: 'jain' }],
+      ['change my allergies to peanut and dairy', { allergens: ['peanut', 'dairy'] }],
+      ['change my food preferences to Desserts', { foodPreferences: ['Desserts'] }],
+      ['change my budget to ₹800', { budget: 800 }],
+      ['change my address to Ghatkopar East, Mumbai lat 19.086 lng 72.908', { address: { label: 'Home', line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.086, lng: 72.908 } }],
+    ];
+    for (const [message, payload] of cases) {
+      expect(profileUpdateFromMessage(message)?.payload, message).toEqual(payload);
+      await service.chat(user, 'http://twiggy.test/mcp', 'session-token', message);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(cases.length);
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual(cases.map(([, payload]) => payload));
   });
 });

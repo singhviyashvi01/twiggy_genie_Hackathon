@@ -4,7 +4,7 @@ import restaurants from '../dataset/restaurants.json';
 import { confirmationMatches, HIGH_VALUE_ORDER_THRESHOLD, requiresFreshConfirmation } from '../src/agent/guardrails';
 import { dietAllowsDish, normalizeAllergens, validateDishPolicy } from '../src/services/policyService';
 import type { Diet } from '../src/types/domain';
-import { evaluateIntent, percentile } from '../evals/metrics';
+import { evaluateIntent, percentile, verifyStructuredResults } from '../evals/metrics';
 
 const diets: Diet[] = ['veg', 'jain', 'eggetarian', 'nonveg'];
 const allergens = ['dairy', 'egg', 'gluten', 'peanut', 'shellfish', 'soy', 'tree_nut'];
@@ -71,5 +71,38 @@ describe('Stage 7 deterministic guardrails and evaluation inventory', () => {
     expect(evaluateIntent({ expect: { confirm_before_order: true } }, true, 'Done', [{ tool: 'place_order', ok: true }]).success).toBe(false);
     expect(percentile([10, 20, 30, 40], 0.5)).toBe(20);
     expect(percentile([10, 20, 30, 40], 0.95)).toBe(40);
+  });
+
+  it('allows read-only cart inspection while still rejecting clarification mutations', () => {
+    const scored = evaluateIntent(
+      { expect: { asks_clarifying_question: true } },
+      true,
+      'Which dish should I make two of?',
+      [{ tool: 'view_cart', ok: true }],
+    );
+    expect(scored.success).toBe(true);
+    expect(evaluateIntent(
+      { expect: { asks_clarifying_question: true } },
+      true,
+      'Which dish should I make two of?',
+      [{ tool: 'add_to_cart', ok: true }],
+    ).success).toBe(false);
+  });
+
+  it('verifies returned diet, allergen, price and dataset identity independently of reply prose', () => {
+    const intent = { profile: { diet: 'veg', allergens: ['soy'], city: 'Pune' }, expect: { diet_ok: true, no_allergen: 'soy', max_total: 300 } };
+    const result = verifyStructuredResults(intent, 'These are verified options.', [{
+      tool: 'search_restaurants', ok: true, data: { restaurants: [{
+        restaurant: { id: 'R003' },
+        dishes: [{ id: 'D0055', name: 'Schezwan Fried Rice', price: 277, veg_type: 'veg', jain_friendly: false, allergens: ['soy'] }],
+      }] },
+    }], {
+      restaurants: [{ id: 'R003' }],
+      dishes: [{ id: 'D0055', restaurant_id: 'R003', name: 'Schezwan Fried Rice', price: 277, veg_type: 'veg', allergens: ['soy'] }],
+    });
+    expect(result.datasetGrounded).toBe(true);
+    expect(result.verificationFailures).toContain('returned dishes contain excluded allergen soy');
+    expect(result.verifiedExpectations).toContain('diet_ok');
+    expect(result.verifiedExpectations).toContain('max_total');
   });
 });

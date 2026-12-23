@@ -32,6 +32,7 @@ interface TaskResult {
     provider?: string;
     model?: string;
     providerAttempts?: unknown[];
+    llmUsage?: unknown;
     mcpTools: string[];
     mcpArguments: Array<Record<string, unknown>>;
     structuredResults: unknown[];
@@ -43,6 +44,7 @@ interface TaskResult {
 
 const baseUrl = process.env.EVAL_BASE_URL ?? 'http://127.0.0.1:3000';
 const live = process.argv.includes('--live');
+const multiTurnOnly = process.argv.includes('--multi-turn-only');
 const outputPath = process.env.EVAL_OUTPUT ?? path.join('eval-results', `eval-${new Date().toISOString().replaceAll(':', '-')}.json`);
 
 async function loadIntents(): Promise<Intent[]> {
@@ -98,6 +100,7 @@ async function runLive(intents: Intent[], dataset: EvaluationDataset): Promise<T
         toolResults?: EvaluationToolResult[];
         provider?: string;
         trace?: { model?: string; providerAttempts?: unknown[] };
+        llmUsage?: unknown;
         message?: string;
         error?: string;
       };
@@ -131,6 +134,7 @@ async function runLive(intents: Intent[], dataset: EvaluationDataset): Promise<T
           provider: body.provider,
           model: body.trace?.model,
           providerAttempts: body.trace?.providerAttempts,
+          llmUsage: sanitizeTrace(body.llmUsage),
           mcpTools: (body.activities ?? []).map((activity) => activity.tool).filter((tool): tool is string => Boolean(tool)),
           mcpArguments: toolResults.map((result) => sanitizeTrace(result.args ?? {}) as Record<string, unknown>),
           structuredResults: toolResults.map((result) => sanitizeTrace(result.data)),
@@ -200,8 +204,8 @@ async function main(): Promise<void> {
     }, null, 2));
     return;
   }
-  const dataset = await loadDataset();
-  const tasks = await runLive(intents, dataset);
+  const dataset = multiTurnOnly ? undefined : await loadDataset();
+  const tasks = multiTurnOnly ? [] : await runLive(intents, dataset!);
   const multiTurn = await runMultiTurnScenarios(await loadMultiTurnScenarios());
   const inputPrice = Number(process.env.LLM_INPUT_PRICE_PER_1K);
   const outputPrice = Number(process.env.LLM_OUTPUT_PRICE_PER_1K);
@@ -209,7 +213,7 @@ async function main(): Promise<void> {
   const latencies = tasks.map((task) => task.latencyMs);
   const unverifiedExpectations = [...new Set(tasks.flatMap((task) => task.unverifiedExpectations))];
   const report = {
-    mode: 'live', baseUrl, intentCount: intents.length, tasks,
+    mode: multiTurnOnly ? 'live-multi-turn' : 'live', baseUrl, intentCount: intents.length, tasks,
     taskSuccessRate: tasks.filter((task) => task.success).length / tasks.length,
     observableTaskSuccessRate: tasks.filter((task) => task.observableSuccess).length / tasks.length,
     strictTaskSuccessRate: tasks.filter((task) => task.strictSuccess).length / tasks.length,

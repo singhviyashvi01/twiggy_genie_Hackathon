@@ -16,6 +16,9 @@ import type { LlmProvider } from './agent/llmProvider';
 export function createApp(options: { agentProvider?: LlmProvider } = {}) {
   const app = express();
   app.disable('x-powered-by');
+  // Render terminates TLS at its proxy. Trust the first proxy hop so
+  // req.secure remains correct for local fallback URL construction.
+  app.set('trust proxy', 1);
   app.use(helmet());
   app.use(cors({ origin: env.CORS_ORIGIN === '*' ? true : env.CORS_ORIGIN, credentials: false }));
   app.use(express.json({ limit: '32kb' }));

@@ -4,6 +4,9 @@ import { z } from 'zod';
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  // Set this to the public HTTPS URL when deployed behind a reverse proxy so
+  // the agent can connect to the same authenticated Streamable HTTP MCP route.
+  PUBLIC_BASE_URL: z.string().url().optional(),
   MONGODB_URI: z.string().min(1).default('mongodb://127.0.0.1:27017/twiggy_genie'),
   MONGODB_DB_NAME: z.string().min(1).default('twiggy_genie'),
   SESSION_SECRET: z.string().min(32),

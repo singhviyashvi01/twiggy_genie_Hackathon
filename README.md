@@ -81,8 +81,8 @@ Latest deterministic verification is reported by the test command at the time it
 ### Backend (Render, Fly.io or another Node/Docker host)
 
 1. Provision MongoDB Atlas with Network Access restricted to deployment egress where possible. Atlas clusters provide the replica-set/transaction support required by atomic order placement.
-2. Deploy the repository root using the included `Dockerfile`, or run `npm ci`, `npm run build`, and `node dist/src/server.js`.
-3. Set these backend variables in the host dashboard; do not commit them: `NODE_ENV=production`, host `PORT`, `MONGODB_URI`, `MONGODB_DB_NAME`, a random 32+ character `SESSION_SECRET`, `SESSION_TTL_SECONDS`, `CONFIRMATION_TTL_SECONDS`, `CORS_ORIGIN=https://your-frontend-domain.example`, `EVAL_TOKEN_ENABLED=false`, and the optional `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_TIMEOUT_MS`.
+2. For a native Node Render service, set the root directory to the repository root, build command to `npm ci && npm run build`, and start command to `npm start`. The included `Dockerfile` is an alternative; its command is already configured.
+3. Set these backend variables in the host dashboard; do not commit them: `NODE_ENV=production`, Render's supplied `PORT`, `PUBLIC_BASE_URL=https://your-backend.onrender.com`, `MONGODB_URI`, `MONGODB_DB_NAME`, a random 32+ character `SESSION_SECRET`, `SESSION_TTL_SECONDS`, `CONFIRMATION_TTL_SECONDS`, `CORS_ORIGIN=https://your-frontend-domain.example`, and `EVAL_TOKEN_ENABLED=false`. For chat, configure `LLM_PROVIDER`, its corresponding key/model and any explicitly configured fallback keys/models. Set `GEOAPIFY_API_KEY` when address autocomplete/geocoding is enabled. Provider timeout, retry and cooldown variables are optional and have safe defaults.
 4. The health check is `GET /health`. The MCP endpoint is `/mcp`; the agent endpoint is `/api/agent/chat`.
 5. Seed the supplied catalog once in the deployment environment with `npm run seed`; the import is validated and idempotent. Never seed from the frontend.
 

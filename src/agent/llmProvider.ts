@@ -213,7 +213,11 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         if (!message || (message.content == null && !message.tool_calls?.length)) {
           throw new AppError(503, 'AgentUnavailable', 'The AI agent returned no usable response');
         }
-        logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
+        logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started, usage: payload.usage ? {
+          inputTokens: payload.usage.prompt_tokens,
+          outputTokens: payload.usage.completion_tokens,
+          totalTokens: payload.usage.total_tokens,
+        } : undefined });
         return {
           message: normalizeCompatibleToolCalls(message, tools),
           provider: this.name,
@@ -387,7 +391,11 @@ export class GeminiProvider implements LlmProvider {
           },
         }] : []);
         if (text == null && toolCalls.length === 0) throw providerError(undefined, 'The model returned no usable response');
-        logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started });
+        logProviderEvent({ provider: this.name, model: this.model, status: response.status, retryNumber, durationMs: Date.now() - started, usage: payload.usageMetadata ? {
+          inputTokens: payload.usageMetadata.promptTokenCount,
+          outputTokens: payload.usageMetadata.candidatesTokenCount,
+          totalTokens: payload.usageMetadata.totalTokenCount,
+        } : undefined });
         return {
           message: { role: 'assistant', content: text, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
           provider: this.name,
@@ -548,10 +556,17 @@ function configuredFallbackProviders(excludeModel?: string): LlmProvider[] {
   return entries
     .map((entry) => providerFromChainEntry(entry.trim()))
     .filter((provider): provider is LlmProvider => {
-      if (!provider || provider.model === excludeModel || seen.has(`${provider.name}:${provider.model}`)) return false;
+      if (!provider || provider.model === excludeModel || !supportsToolCalling(provider.model ?? '') || seen.has(`${provider.name}:${provider.model}`)) return false;
       seen.add(`${provider.name}:${provider.model}`);
       return true;
     });
+}
+
+function supportsToolCalling(model: string): boolean {
+  // These model families are transcription, embedding, image, moderation or
+  // safety-only endpoints. They cannot reliably accept the complete MCP
+  // function schema and must never be selected as an ordering fallback.
+  return !/(?:whisper|transcrib|embed|rerank|prompt[-_ ]?guard|safeguard|image|tts)/i.test(model);
 }
 
 export function createLlmProvider(): LlmProvider {

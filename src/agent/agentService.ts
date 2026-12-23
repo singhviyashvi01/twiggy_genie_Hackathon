@@ -478,26 +478,24 @@ function compactContextSummary(messages: AgentMessage[]): string {
   ].filter(Boolean).join('. ');
 }
 
+export function providerConversationStart(messages: AgentMessage[]): number {
+  let start = Math.max(1, messages.length - 8);
+  while (start > 1 && messages[start]?.role !== 'user') start -= 1;
+  return start;
+}
+
 function compactProviderMessages(conversation: Conversation, mcpAvailable: boolean): AgentMessage[] {
   const system = conversation.messages[0];
   // The stored conversation remains available for follow-ups, but providers
   // only need the recent, decision-relevant window. Sending every restaurant
   // and dish returned by a search caused Groq TPM failures and made fallback
   // look like an upstream 503.
-  const recentStart = Math.max(1, conversation.messages.length - 8);
-  let latestUserIndex = -1;
-  for (let index = conversation.messages.length - 1; index >= 1; index -= 1) {
-    if (conversation.messages[index].role === 'user') {
-      latestUserIndex = index;
-      break;
-    }
-  }
-  // Gemini requires a model function-call part to follow a user turn or a
-  // function response. If a long tool loop is sliced at an arbitrary index,
-  // the provider can receive a function call as the first content turn and
-  // reject the whole request. Retain the latest user turn and the complete
-  // sequence that follows it.
-  const start = latestUserIndex >= 1 && latestUserIndex < recentStart ? latestUserIndex : recentStart;
+  // Gemini requires every functionResponse to immediately follow the model
+  // functionCall that produced it. A raw last-N slice can begin in the middle
+  // of a previous tool exchange, leaving an orphan response at the start of a
+  // request. Rewind the slice to the preceding user boundary so every retained
+  // tool exchange stays structurally complete while the context remains small.
+  const start = providerConversationStart(conversation.messages);
   const recent = conversation.messages.slice(start).map(compactMessageForProvider);
   const context: AgentMessage[] = conversation.contextSummary
     ? [{ role: 'system', content: `Compact conversation context (informational only): ${conversation.contextSummary}` }]

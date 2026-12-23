@@ -1,10 +1,31 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentService, applyCatalogConstraints, classifyAgentIntent, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, isContextualCatalogFollowUp, isLessSpicyRequest, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, rankSearchResults } from '../src/agent/agentService';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, isContextualCatalogFollowUp, isLessSpicyRequest, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults } from '../src/agent/agentService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
 describe('agent MCP availability boundary', () => {
   afterEach(() => vi.unstubAllGlobals());
+  it('does not begin provider context in the middle of a tool exchange', () => {
+    const messages = [
+      { role: 'system' as const, content: 'system' },
+      { role: 'user' as const, content: 'first' },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c1', type: 'function' as const, function: { name: 'search_restaurants', arguments: '{}' } }] },
+      { role: 'tool' as const, name: 'search_restaurants', tool_call_id: 'c1', content: '{}' },
+      { role: 'assistant' as const, content: 'done' },
+      { role: 'user' as const, content: 'second' },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c2', type: 'function' as const, function: { name: 'view_cart', arguments: '{}' } }] },
+      { role: 'tool' as const, name: 'view_cart', tool_call_id: 'c2', content: '{}' },
+      { role: 'user' as const, content: 'third' },
+      { role: 'assistant' as const, content: 'third response' },
+      { role: 'user' as const, content: 'fourth' },
+      { role: 'assistant' as const, content: 'fourth response' },
+      { role: 'user' as const, content: 'fifth' },
+      { role: 'assistant' as const, content: 'fifth response' },
+    ];
+    const start = providerConversationStart(messages);
+    expect(messages[start].role).toBe('user');
+    expect(messages[start].content).toBe('second');
+  });
   it('formats filtered Chaat Hub 1 menu fields from the dataset without LLM-owned values', () => {
     const dishes = JSON.parse(readFileSync('dataset/dishes.json', 'utf8'))
       .filter((dish: { restaurant_id: string; id: string }) => dish.restaurant_id === 'R001'

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentService, applyCatalogConstraints, classifyAgentIntent, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, isContextualCatalogFollowUp, isLessSpicyRequest, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults } from '../src/agent/agentService';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, isContextualCatalogFollowUp, isLessSpicyRequest, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, searchEntityForMessage } from '../src/agent/agentService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
 describe('agent MCP availability boundary', () => {
@@ -78,6 +78,36 @@ describe('agent MCP availability boundary', () => {
       dishes: [{ id: 'D0009', name: 'Rava Upma (Regular)', price: 228, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
     }] });
     expect(output).toContain('- Rava Upma (Regular) — ₹228 (ID: D0009)');
+  });
+
+  it('keeps restaurant discovery at the restaurant entity level even when MCP joins dishes', () => {
+    const value = { restaurants: [{
+      restaurant: { id: 'R001', name: 'Chaat Hub 1', city: 'Mumbai', cuisine: 'South Indian', rating: 4.7, is_open: true, price_band: 2 },
+      eta: { etaMinutes: 24 },
+      dishes: [{ id: 'D0009', name: 'Rava Upma (Regular)', price: 228, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
+    }] };
+    expect(searchEntityForMessage('Find restaurants in Mumbai')).toBe('restaurant');
+    expect(classifyAgentIntent('Find restaurants in Mumbai')).toBe('recommendation');
+    const output = formatAuthoritativeSearch(value, false, 'Find restaurants in Mumbai');
+    expect(output).toContain('## Verified restaurants');
+    expect(output).toContain('Chaat Hub 1 (ID: R001)');
+    expect(output).not.toContain('Rava Upma (Regular)');
+  });
+
+  it('groups dish recommendations under each restaurant without repeating restaurant details', () => {
+    const output = formatAuthoritativeSearch({ restaurants: [
+      {
+        restaurant: { id: 'R001', name: 'Chaat Hub 1', city: 'Mumbai', cuisine: 'South Indian', rating: 4.7, is_open: true, price_band: 2 },
+        dishes: [
+          { id: 'D0009', name: 'Rava Upma (Regular)', price: 228, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 },
+          { id: 'D0017', name: 'Medu Vada (Regular)', price: 286, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.4 },
+        ],
+      },
+    ] }, false, 'Find dishes under ₹300');
+    expect(searchEntityForMessage('Find dishes under ₹300')).toBe('dish');
+    expect(output.match(/### Chaat Hub 1/g)).toHaveLength(1);
+    expect(output).toContain('- Rava Upma (Regular) — ₹228');
+    expect(output).toContain('- Medu Vada (Regular) — ₹286');
   });
 
   it('ranks verified results according to dish, restaurant, and two-level intent', () => {

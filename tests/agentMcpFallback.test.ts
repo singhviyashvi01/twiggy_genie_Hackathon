@@ -180,6 +180,14 @@ describe('agent MCP availability boundary', () => {
       .toBe('What should I optimize for first—city, cuisine, diet/allergens, budget, or delivery time?');
   });
 
+  it('searches actionable nearby restaurants using the saved city and diet without optional clarification', () => {
+    const user = { city: 'Mumbai' };
+    expect(isVagueSearchIntent('Search nearby restaurants, it must be veg', user)).toBe(false);
+    expect(isVagueSearchIntent('Search nearby restaurants', user)).toBe(false);
+    expect(isVagueSearchIntent('Find restaurants', { city: '' }, 'Earlier search in Mumbai')).toBe(false);
+    expect(isVagueSearchIntent('Find me some food', { city: 'Mumbai' })).toBe(true);
+  });
+
   it('explains missing profile data and constraint-specific search failures', () => {
     const incompleteUser = { id: 'incomplete-user', email: 'incomplete@example.com', city: '', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
     expect(formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'MissingProfileInformation', message: 'I need your city before I can filter food safely.' }] }, false, 'Find food', incompleteUser))

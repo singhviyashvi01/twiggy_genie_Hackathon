@@ -878,9 +878,16 @@ export function isVagueSearchIntent(
   if (multiDishConstraintsFromMessage(message)) return false;
   const hasConstraint = /\b(?:jain|vegan?|vegetarian|non[- ]?veg|eggetarian|spicy|mild|gluten[- ]?free|dairy[- ]?free|allerg(?:y|ies)|without|no\s+\w+|under\s*(?:₹|rs\.?|inr)?\s*\d|within\s*\d+\s*(?:min|minute)|\b(?:biryani|chinese|dessert|healthy|north indian|seafood|south indian|street food)\b)\b/i.test(lower);
   const hasSpecificDish = Boolean(explicitDishQueryFromMessage(message));
+  const hasExplicitLocation = Boolean(explicitCityFromMessage(message));
+  const hasContextLocation = Boolean(explicitCityFromMessage(priorContext));
+  const hasResolvedLocation = Boolean(user?.city?.trim()) || hasExplicitLocation || hasContextLocation;
+  const asksForConcreteEntity = /\b(?:restaurant|restaurants|resto|restos|dish|dishes|menu|food\s+items?)\b/i.test(lower);
   // A saved city/profile supplies defaults, but it does not turn an otherwise
   // content-free request into an actionable recommendation. Ask one focused
-  // question instead of searching the whole eligible catalog.
+  // question instead of searching the whole eligible catalog. A concrete
+  // restaurant/dish/menu request is actionable when its location is already
+  // available from the profile, current message, or prior catalog context.
+  if (!hasConstraint && !hasSpecificDish && hasResolvedLocation && asksForConcreteEntity) return false;
   return !hasConstraint && !hasSpecificDish
     && /\b(?:find|show|search|recommend|want|give)\b/.test(lower)
     && (/\b(?:food|restaurant|restaurants|something|anything|options?|dishes?)\b/.test(lower)

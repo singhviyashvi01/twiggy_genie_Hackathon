@@ -7,13 +7,8 @@ import { autocompleteAddress, resolveDeliveryAddress } from '../services/geocodi
 import { z } from 'zod';
 
 export const profileRouter = Router();
-profileRouter.use(requireBearerAuth);
-
-profileRouter.get('/', (_req, res) => {
-  res.set('Cache-Control', 'no-store');
-  res.json({ user: _req.user });
-});
-
+// Address autocomplete is needed before signup creates a bearer token. It is
+// not user-specific; the Geoapify key remains server-side in env.GEOAPIFY_API_KEY.
 profileRouter.post('/autocomplete', async (req, res, next) => {
   try {
     const input = z.object({ text: z.string().trim().min(3).max(200) }).strict().parse(req.body);
@@ -21,6 +16,13 @@ profileRouter.post('/autocomplete', async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+profileRouter.use(requireBearerAuth);
+
+profileRouter.get('/', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ user: _req.user });
 });
 
 profileRouter.patch('/', async (req, res, next) => {

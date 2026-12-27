@@ -1,6 +1,11 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { api, Cart, Diet, Dish, foodPreferenceOptions, GroupOrder, MysteryResult, Order, Preview, Restaurant, SearchResult, supportedCities, ToolResult, User } from './api';
 import { runChatRequest } from './chatRequest';
+import { selectMealDishes } from './mealPlanner';
+import Lenis from 'lenis';
+import 'lenis/dist/lenis.css';
+import '@google/model-viewer';
+import Loader from './Loader';
 import './styles.css';
 
 const diets: Diet[] = ['veg', 'jain', 'eggetarian', 'nonveg'];
@@ -29,15 +34,15 @@ function speechRecognitionConstructor(): SpeechRecognitionConstructor | undefine
   return browserWindow.SpeechRecognition || browserWindow.webkitSpeechRecognition;
 }
 
-function VisualDishCard({ dish, cuisine, onAdd, onAsk, busy = false }: { dish: Dish; cuisine: string; onAdd?: () => void; onAsk?: () => void; busy?: boolean }) {
+function VisualDishCard({ dish, cuisine, onAdd, onAsk, busy = false, added = false, chatVisual = false }: { dish: Dish; cuisine: string; onAdd?: () => void; onAsk?: () => void; busy?: boolean; added?: boolean; chatVisual?: boolean }) {
   return <article className="visual-dish-card">
-    <div className="visual-dish-image"><span aria-hidden="true">✦</span><span className="dish-veg-badge"><i className={dish.veg_type === 'veg' ? 'veg' : dish.veg_type === 'egg' ? 'egg' : 'nonveg'} />{dish.veg_type === 'nonveg' ? 'Non-veg' : dish.veg_type === 'egg' ? 'Egg' : 'Veg'}</span></div>
-    <div className="visual-dish-body"><div className="visual-dish-heading"><h3>{dish.name}</h3><strong>{money(dish.price)}</strong></div><div className="visual-dish-meta"><span>★ {dish.rating.toFixed(1)}</span><span>🌶 {dish.spice_level}/5</span></div><div className="visual-dish-tags">{dish.jain_friendly && <span>Jain-friendly</span>}{dish.allergens.length > 0 ? <span>Contains {dish.allergens.join(', ')}</span> : <span>No recorded allergens</span>}</div><div className="visual-dish-actions">{onAsk && <button className="text-button" type="button" onClick={onAsk}>Ask Twiggy</button>}{onAdd && <button className="button primary small" type="button" disabled={busy} onClick={onAdd}>{busy ? 'Adding…' : 'Add to cart'}</button>}</div></div>
+    {chatVisual ? <div className="visual-dish-banner"><div className="visual-dish-icon" aria-hidden="true">✦</div><div><span className="visual-dish-category">{cuisine}</span><small>Verified menu item</small></div><span className="dish-veg-badge"><i className={dish.veg_type === 'veg' ? 'veg' : dish.veg_type === 'egg' ? 'egg' : 'nonveg'} />{dish.veg_type === 'nonveg' ? 'Non-veg' : dish.veg_type === 'egg' ? 'Egg' : 'Veg'}</span></div> : <div className="visual-dish-image"><span aria-hidden="true">✦</span><span className="dish-veg-badge"><i className={dish.veg_type === 'veg' ? 'veg' : dish.veg_type === 'egg' ? 'egg' : 'nonveg'} />{dish.veg_type === 'nonveg' ? 'Non-veg' : dish.veg_type === 'egg' ? 'Egg' : 'Veg'}</span></div>}
+    <div className="visual-dish-body"><div className="visual-dish-heading"><h3>{dish.name}</h3><strong>{money(dish.price)}</strong></div><div className="visual-dish-meta"><span>★ {dish.rating.toFixed(1)}</span><span>🌶 {dish.spice_level}/5</span>{chatVisual && <span>⌁ {dish.prep_minutes} min</span>}</div>{chatVisual && <p className="visual-dish-description">{cuisine} menu · {dish.jain_friendly ? 'Jain-friendly preparation recorded' : 'Dietary details shown from the menu record'}</p>}<div className="visual-dish-tags">{dish.jain_friendly && <span>Jain-friendly</span>}{dish.allergens.length > 0 ? <span>Contains {dish.allergens.join(', ')}</span> : <span>No recorded allergens</span>}</div><div className="visual-dish-actions">{onAsk && <button className="text-button" type="button" onClick={onAsk}>Ask Twiggy</button>}{onAdd && <button className="button primary small" type="button" disabled={busy} onClick={onAdd}>{busy ? 'Adding…' : added ? 'Added ✓' : 'Add to cart'}</button>}</div></div>
   </article>;
 }
 
-function VisualDishGrid({ dishes, cuisine, onAdd, onAsk, busyDishId }: { dishes: Dish[]; cuisine: string; onAdd?: (dish: Dish) => void; onAsk?: (dish: Dish) => void; busyDishId?: string }) {
-  return <div className="visual-dish-grid">{dishes.map(dish => <VisualDishCard key={dish.id} dish={dish} cuisine={cuisine} onAdd={onAdd ? () => onAdd(dish) : undefined} onAsk={onAsk ? () => onAsk(dish) : undefined} busy={busyDishId === dish.id} />)}</div>;
+function VisualDishGrid({ dishes, cuisine, onAdd, onAsk, busyDishId, addedDishId, chatVisual = false }: { dishes: Dish[]; cuisine: string; onAdd?: (dish: Dish) => void; onAsk?: (dish: Dish) => void; busyDishId?: string; addedDishId?: string; chatVisual?: boolean }) {
+  return <div className="visual-dish-grid">{dishes.map(dish => <VisualDishCard key={dish.id} dish={dish} cuisine={cuisine} chatVisual={chatVisual} added={addedDishId === dish.id} onAdd={onAdd ? () => onAdd(dish) : undefined} onAsk={onAsk ? () => onAsk(dish) : undefined} busy={busyDishId === dish.id} />)}</div>;
 }
 
 function speakText(text: string) {
@@ -73,6 +78,66 @@ function playAudioNotes(notes: number[], stepMs: number, durationMs: number) {
 
 function playShuffleSound() { playAudioNotes([180, 230], 38, 75); }
 function playMagicSound() { playAudioNotes([523, 659, 784, 1047], 105, 210); }
+
+function LandingPage({ onStart }: { onStart: (mode: 'login' | 'signup') => void }) {
+  useEffect(() => {
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let lenis: Lenis | null = null;
+    let frame = 0;
+
+    const stop = () => {
+      window.cancelAnimationFrame(frame);
+      lenis?.destroy();
+      lenis = null;
+    };
+
+    const tick = (time: number) => {
+      if (!lenis) return;
+      lenis.raf(time);
+      frame = window.requestAnimationFrame(tick);
+    };
+
+    const start = () => {
+      stop();
+      if (reducedMotion.matches) return;
+      lenis = new Lenis({
+        lerp: 0.06,
+        smoothWheel: true,
+        syncTouch: false,
+        wheelMultiplier: 1,
+        anchors: true,
+      });
+      frame = window.requestAnimationFrame(tick);
+    };
+
+    start();
+    reducedMotion.addEventListener('change', start);
+    return () => {
+      reducedMotion.removeEventListener('change', start);
+      stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    const stage = document.querySelector('.landing-hero-art');
+    if (!stage) return;
+    const viewer = document.createElement('model-viewer');
+    viewer.className = 'landing-model';
+    viewer.setAttribute('src', '/models/twiggy-yellow-rice.glb');
+    viewer.setAttribute('alt', 'A bowl of yellow rice rotating in the Twiggy Genie hero');
+    viewer.setAttribute('camera-controls', '');
+    viewer.setAttribute('disable-zoom', '');
+    viewer.setAttribute('auto-rotate', '');
+    viewer.setAttribute('auto-rotate-delay', '0');
+    viewer.setAttribute('rotation-per-second', '20deg');
+    viewer.setAttribute('interaction-prompt', 'none');
+    viewer.setAttribute('shadow-intensity', '1');
+    stage.appendChild(viewer);
+    return () => viewer.remove();
+  }, []);
+
+  return <main className="landing-page"><div className="landing-glow landing-glow-one" /><div className="landing-glow landing-glow-two" /><header className="landing-nav"><button className="landing-brand" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}><span>✦</span> Twiggy <em>Genie</em></button><nav><a href="#how-it-works">How it works</a><a href="#perfect-meal">Perfect meal</a><a href="#safe-checkout">Safe checkout</a></nav><div className="landing-auth"><button className="landing-ghost" onClick={() => onStart('login')}>Log in</button><button className="landing-primary small" onClick={() => onStart('signup')}>Get started</button></div></header><section className="landing-hero"><div className="landing-hero-copy"><span className="landing-eyebrow">YOUR PERSONAL FOOD COMPANION · INDIA</span><h1>FIND YOUR<br /><i>PERFECT</i><br />BITE.</h1><p>Tell Twiggy what you’re craving. She finds real food that fits your taste, your profile and your moment.</p><div className="landing-hero-actions"><button className="landing-primary" onClick={() => onStart('signup')}>Start with Twiggy <span>↗</span></button><button className="landing-text-link" onClick={() => onStart('login')}>I already have an account →</button></div><div className="landing-proof"><span><b>✦</b> Profile-aware</span><span><b>◌</b> Real menus</span><span><b>⌁</b> Safe checkout</span></div></div><div className="landing-hero-art" aria-hidden="true"><div className="landing-orbit orbit-one" /><div className="landing-orbit orbit-two" /><div className="landing-bowl"><span className="bowl-steam steam-one" /><span className="bowl-steam steam-two" /><span className="bowl-food">✦</span><span className="bowl-leaf leaf-one">⌁</span><span className="bowl-leaf leaf-two">⌁</span></div><span className="landing-stamp">EAT<br /><em>CURIOUS</em></span><span className="landing-side-note">GOOD FOOD<br />NO GUESSWORK</span></div></section><div className="landing-divider"><span>✦</span><span>BUILT FOR YOUR CRAVINGS</span><span>✦</span></div><section className="landing-section" id="how-it-works"><div className="landing-section-title"><span className="landing-eyebrow">THE GENIE EFFECT</span><h2>Less scrolling.<br /><i>More savouring.</i></h2></div><div className="landing-feature-grid"><article><span className="landing-feature-number">01</span><h3>Say what you feel</h3><p>Natural language, English or Hinglish. “Something spicy under ₹300” is enough to begin.</p></article><article><span className="landing-feature-number">02</span><h3>She gets your context</h3><p>Your diet, allergies, city and budget stay in the picture without making you repeat yourself.</p></article><article><span className="landing-feature-number">03</span><h3>You stay in control</h3><p>Verified menus, server-side totals and an explicit confirmation before any order is placed.</p></article></div></section><section className="landing-meal-band" id="perfect-meal"><div><span className="landing-eyebrow">A LITTLE FOOD MAGIC</span><h2>BUILD A MEAL<br /><i>THAT FEELS LIKE YOU.</i></h2></div><div className="landing-meal-copy"><p>Take the playful quiz. Twiggy combines real dishes from open restaurants into a meal that matches your mood, hunger, spice tolerance and budget.</p><button className="landing-ghost" onClick={() => onStart('signup')}>Make it personal →</button></div></section><section className="landing-safe" id="safe-checkout"><span className="landing-eyebrow">THOUGHTFUL BY DESIGN</span><h2>YOUR CRAVING.<br /><i>YOUR RULES.</i></h2><div className="landing-safe-row"><span>Diet-aware recommendations</span><span>Allergen-conscious filtering</span><span>Transparent totals</span><span>One clear confirmation</span></div></section><footer className="landing-footer"><button className="landing-brand" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}><span>✦</span> Twiggy <em>Genie</em></button><small>Made for better food decisions.</small><button className="landing-text-link" onClick={() => onStart('signup')}>Join the table ↗</button></footer></main>;
+}
 
 function AuthScreen({ onAuth }: { onAuth: (user: User) => void }) {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
@@ -124,7 +189,47 @@ function ActivityStrip({ activities }: { activities: Array<{ tool: string; ok: b
 
 function PreviewCard({ preview, onConfirm, busy }: { preview: Preview; onConfirm: () => void; busy: boolean }) { return <div className="preview-card"><div className="preview-top"><div><span className="eyebrow">READY TO REVIEW</span><h3>Your order, exactly as requested</h3></div><span className="secure-pill">⌁ server verified</span></div><div className="preview-items">{preview.items.map(item => <div className="preview-line" key={item.dishId}><span><strong>{item.quantity} ×</strong> {item.name}</span><b>{money(item.lineTotal)}</b></div>)}</div><div className="preview-total"><span>Final total</span><strong>{money(preview.total)}</strong></div><p className="preview-note">Delivery to {preview.deliveryAddress.city} · ETA {preview.etaMinutes} min</p><button className="button primary full" onClick={onConfirm} disabled={busy}>{busy ? 'Placing securely…' : 'Confirm & place order'}</button><small>Nothing is placed until you confirm.</small></div>; }
 
-type ChatMessage = { role: 'user' | 'assistant'; text: string; preview?: Preview; activities?: Array<{ tool: string; ok: boolean }>; menu?: MysteryResult };
+type ChatCatalogGroup = { restaurant: Restaurant; dishes: Dish[] };
+type ChatRestaurantResult = { restaurant: Restaurant; etaMinutes: number | null };
+type ChatMessage = { role: 'user' | 'assistant'; text: string; preview?: Preview; activities?: Array<{ tool: string; ok: boolean }>; menu?: MysteryResult; catalog?: ChatCatalogGroup[]; restaurants?: ChatRestaurantResult[] };
+
+function visualCatalogFromResults(results: ToolResult[]): ChatCatalogGroup[] {
+  const groups: ChatCatalogGroup[] = [];
+  for (const result of results) {
+    if (!result.ok || !result.data || typeof result.data !== 'object') continue;
+    const data = result.data as { restaurant?: Restaurant; dishes?: Dish[]; restaurants?: Array<{ restaurant?: Restaurant; dishes?: Dish[] }> };
+    if (result.tool === 'get_menu' && data.restaurant && Array.isArray(data.dishes)) {
+      groups.push({ restaurant: data.restaurant, dishes: data.dishes });
+    }
+    if (result.tool === 'search_restaurants' && Array.isArray(data.restaurants)) {
+      for (const item of data.restaurants) {
+        if (item.restaurant && Array.isArray(item.dishes) && item.dishes.length > 0) groups.push({ restaurant: item.restaurant, dishes: item.dishes });
+      }
+    }
+  }
+  return [...new Map(groups.map(group => [group.restaurant.id, group])).values()];
+}
+
+function visualRestaurantsFromResults(results: ToolResult[]): ChatRestaurantResult[] {
+  const restaurants: ChatRestaurantResult[] = [];
+  for (const result of results) {
+    if (!result.ok || result.tool !== 'search_restaurants' || !result.data || typeof result.data !== 'object') continue;
+    const data = result.data as { restaurants?: Array<{ restaurant?: Restaurant; eta?: { etaMinutes?: number | null } }> };
+    if (!Array.isArray(data.restaurants)) continue;
+    for (const item of data.restaurants) {
+      if (item.restaurant) restaurants.push({ restaurant: item.restaurant, etaMinutes: item.eta?.etaMinutes ?? null });
+    }
+  }
+  return [...new Map(restaurants.map(result => [result.restaurant.id, result])).values()];
+}
+
+function ChatCatalogCards({ groups, onAdd, onAsk, busyDishId }: { groups: ChatCatalogGroup[]; onAdd: (dish: Dish) => void; onAsk: (dish: Dish) => void; busyDishId?: string }) {
+  return <div className="chat-catalog-cards">{groups.map(group => <section className="chat-catalog-group" key={group.restaurant.id}><div className="chat-catalog-heading"><div><span className="eyebrow">VERIFIED MENU</span><h3>{group.restaurant.name}</h3><small>{group.restaurant.cuisine} · ★ {group.restaurant.rating.toFixed(1)}</small></div><span className="open-pill">{group.restaurant.is_open ? 'OPEN' : 'CLOSED'}</span></div><VisualDishGrid dishes={group.dishes} cuisine={group.restaurant.cuisine} chatVisual onAdd={onAdd} onAsk={onAsk} busyDishId={busyDishId} /></section>)}</div>;
+}
+
+function ChatRestaurantCards({ results, onSelect }: { results: ChatRestaurantResult[]; onSelect: (restaurant: Restaurant) => void }) {
+  return <div className="chat-restaurant-cards">{results.map(result => <button className="chat-restaurant-card" type="button" key={result.restaurant.id} onClick={() => onSelect(result.restaurant)}><span className="chat-restaurant-mark" aria-hidden="true">{result.restaurant.cuisine.slice(0, 1)}</span><span className="chat-restaurant-copy"><strong>{result.restaurant.name}</strong><small>{result.restaurant.cuisine} · {result.restaurant.city}</small><small>★ {result.restaurant.rating.toFixed(1)} · {result.restaurant.is_open ? 'Open now' : 'Closed'} · ETA {result.etaMinutes === null ? 'unavailable' : `${result.etaMinutes} min`}</small></span><b aria-hidden="true">→</b></button>)}</div>;
+}
 const welcomeMessage: ChatMessage = { role: 'assistant', text: 'Hi, I’m Twiggy. Tell me what you’re craving, or ask me to find something that fits your diet, allergens and budget.' };
 function chatStorageKey(userId: string) { return `twiggy_chat_${userId}`; }
 function loadChatState(userId: string): { messages: ChatMessage[]; conversationId?: string } {
@@ -165,7 +270,7 @@ function AddressChatForm({ initial, busy, error, onSave }: { initial?: User['add
 }
 
 function MysteryMenuCard({ menu, onAdd, onAsk, busyDishId }: { menu: MysteryResult; onAdd?: (dish: Dish) => void; onAsk?: (dish: Dish) => void; busyDishId?: string }) {
-  return <div className="mystery-menu-card"><div className="mystery-menu-heading"><span className="eyebrow">VERIFIED MENU · {menu.restaurant.name}</span><span className="open-pill">{menu.restaurant.is_open ? 'OPEN' : 'CLOSED'}</span></div><p className="muted small-text">{menu.restaurant.cuisine} · ★ {menu.restaurant.rating.toFixed(1)}{menu.eta.etaMinutes === null ? ' · ETA unavailable until an address is saved' : ` · ETA ${menu.eta.etaMinutes} min`}</p><VisualDishGrid dishes={menu.dishes} cuisine={menu.restaurant.cuisine} onAdd={onAdd} onAsk={onAsk} busyDishId={busyDishId} /><small className="muted">These are live, profile-checked dishes from this restaurant. Ask Twiggy about any dish or add one when you’re ready.</small></div>;
+  return <div className="mystery-menu-card"><div className="mystery-menu-heading"><span className="eyebrow">VERIFIED MENU · {menu.restaurant.name}</span><span className="open-pill">{menu.restaurant.is_open ? 'OPEN' : 'CLOSED'}</span></div><p className="muted small-text">{menu.restaurant.cuisine} · ★ {menu.restaurant.rating.toFixed(1)}{menu.eta.etaMinutes === null ? ' · ETA unavailable until an address is saved' : ` · ETA ${menu.eta.etaMinutes} min`}</p><VisualDishGrid dishes={menu.dishes} cuisine={menu.restaurant.cuisine} chatVisual onAdd={onAdd} onAsk={onAsk} busyDishId={busyDishId} /><small className="muted">These are live, profile-checked dishes from this restaurant. Ask Twiggy about any dish or add one when you’re ready.</small></div>;
 }
 
 function MoveSlideCard({ active }: { active: boolean }) {
@@ -198,6 +303,10 @@ function ChatView({ userId, user, onCartChange, onOrdersChange, onProfileChange 
   useEffect(() => {
     try { localStorage.setItem(chatStorageKey(userId), JSON.stringify({ messages: messages.slice(-100), conversationId })); } catch { /* chat remains usable without persistence */ }
   }, [userId, messages, conversationId]);
+  useEffect(() => {
+    const prefill = localStorage.getItem('twiggy_chat_prefill');
+    if (prefill) { setInput(prefill); localStorage.removeItem('twiggy_chat_prefill'); }
+  }, []);
   async function addDisplayedDish(dish: Dish) {
     if (addingDishId) return;
     setAddingDishId(dish.id); setError('');
@@ -218,7 +327,7 @@ function ChatView({ userId, user, onCartChange, onOrdersChange, onProfileChange 
     const response = await runChatRequest(signal => api.chat(text, conversationId, signal), { isMounted: () => mounted.current, setBusy, setError }, controller);
     if (activeRequest.current === controller) activeRequest.current = undefined;
     if (!mounted.current || !response) { voiceResponseRef.current = false; if (mounted.current) setFailedMessage(text); return; }
-    setConversationId(response.conversationId); if (response.user) { onProfileChange(response.user); void api.me().then(result => onProfileChange(result.user)).catch(() => { /* the chat response is already the persisted update */ }); } const previewResult = response.toolResults.find((r: ToolResult) => r.tool === 'preview_order' && r.ok && r.data?.confirmationId); setMessages(old => [...old, { role: 'assistant', text: response.reply, preview: previewResult?.data, activities: response.activities }]); const cartResult = response.toolResults.find(r => r.tool === 'add_to_cart' || r.tool === 'view_cart'); if (cartResult?.data?.cart !== undefined) onCartChange(cartResult.data.cart); if (response.activities.some(a => a.tool === 'place_order' && a.ok)) onOrdersChange();
+    setConversationId(response.conversationId); if (response.user) { onProfileChange(response.user); void api.me().then(result => onProfileChange(result.user)).catch(() => { /* the chat response is already the persisted update */ }); } const previewResult = response.toolResults.find((r: ToolResult) => r.tool === 'preview_order' && r.ok && r.data?.confirmationId); const catalog = visualCatalogFromResults(response.toolResults); const restaurants = visualRestaurantsFromResults(response.toolResults); setMessages(old => [...old, { role: 'assistant', text: response.reply, preview: previewResult?.data, activities: response.activities, ...(catalog.length > 0 ? { catalog } : {}), ...(restaurants.length > 0 ? { restaurants } : {}) }]); const cartResult = response.toolResults.find(r => r.tool === 'add_to_cart' || r.tool === 'view_cart'); if (cartResult?.data?.cart !== undefined) onCartChange(cartResult.data.cart); if (response.activities.some(a => a.tool === 'place_order' && a.ok)) onOrdersChange();
     if (voiceResponseRef.current) { speakText(response.reply); voiceResponseRef.current = false; }
     if (mounted.current) setFailedMessage(undefined);
   }
@@ -287,16 +396,101 @@ function ChatView({ userId, user, onCartChange, onOrdersChange, onProfileChange 
     }
   }
   async function confirm(preview: Preview) { await send('Yes, please place this order.'); void preview; }
-  return <div className="chat-layout"><div className="chat-main"><div className="chat-intro"><div className="chat-intro-heading"><div><span className="eyebrow">YOUR FOOD COMPANION</span><h2>What are we in the mood for?</h2></div><div className="chat-header-actions"><button className="button outline" type="button" onClick={() => void startNewConversation()} disabled={busy || mysteryBusy} aria-label="Start a new conversation">＋ New conversation</button><button className="button dark spin-wheel-trigger" type="button" onClick={() => setWheelOpen(true)} disabled={busy || mysteryBusy} aria-label="Spin the Wheel">✦ Spin the Wheel</button></div></div><p>Ask naturally. I’ll handle the search, constraints and the details.</p><div className="suggestions">{['Something spicy under ₹300', 'Jain-friendly dinner without peanuts', 'Show my cart'].map(s => <button key={s} onClick={() => void send(s)}>{s} <span>↗</span></button>)}</div></div><div className="chat-thread" ref={threadRef} aria-label="Chat messages">{messages.map((m, i) => <div className={`message-row ${m.role}`} key={i}><div className="avatar">{m.role === 'assistant' ? '✦' : 'Y'}</div><div className="message-bubble">{m.activities && <ActivityStrip activities={m.activities} />}{m.role === 'assistant' && <button className="speaker-button" type="button" onClick={() => speakText(m.text)} aria-label="Read Twiggy's message aloud">🔊</button>}<p>{m.text}</p>{m.menu && <MysteryMenuCard menu={m.menu} onAdd={addDisplayedDish} onAsk={dish => setInput(`Tell me more about ${dish.name}`)} busyDishId={addingDishId} />}{m.preview && <PreviewCard preview={m.preview} onConfirm={() => void confirm(m.preview!)} busy={busy} />}</div></div>)}{profileForm && <div className="message-row assistant"><div className="avatar">✦</div><div className="message-bubble">{profileForm.kind === 'allergens' ? <AllergyChatForm initial={user.allergens} busy={profileFormBusy} error={profileFormError} onSave={allergens => void saveProfileForm({ allergens })} /> : <AddressChatForm initial={user.address} busy={profileFormBusy} error={profileFormError} onSave={address => void saveProfileForm({ address })} />}</div></div>}{busy && <div className="message-row assistant"><div className="avatar">✦</div><div className="typing"><i /><i /><i /></div></div>}</div>{error && <div className="error-banner">{error}{failedMessage && <button className="text-button" onClick={() => void send(failedMessage, false)}>Retry</button>}</div>}<form className="chat-composer" onSubmit={e => { e.preventDefault(); void send(); }}><input value={input} onChange={e => setInput(e.target.value)} placeholder="Tell Twiggy what you feel like eating…" aria-label="Message Twiggy" /><button className={listening ? 'voice-button listening' : 'voice-button'} type="button" onClick={toggleVoiceInput} disabled={busy} aria-label={listening ? 'Stop listening' : 'Speak to Twiggy'} aria-pressed={listening}>{listening ? '■' : '🎙'}</button><button className="send-button" disabled={busy || !input.trim()} aria-label="Send message">↑</button></form><p className="composer-note">Tap the mic to speak in English or Hinglish. Twiggy can reply aloud while you keep your hands free.</p></div><aside className="chat-aside"><div className="aside-card genie-card"><div className="genie-spark">✦</div><h3>Smart by design</h3><p>Diet-aware, allergen-conscious and always transparent about your total.</p><div className="mini-rule" /><span className="status-dot" /> <small>Backend guardrails active</small></div><div className="aside-card"><span className="eyebrow">QUICK START</span><h3>Try saying…</h3><button className="quick-link" onClick={() => void send('Find vegetarian restaurants near me within my budget')}>Find vegetarian restaurants <span>→</span></button><button className="quick-link" onClick={() => void send('Add two dishes')}>Add two dishes <span>→</span></button><button className="quick-link" onClick={() => void send('Preview my order')}>Preview my order <span>→</span></button></div></aside>{wheelOpen && <MysteryWheel busy={mysteryBusy} onSpin={() => void spinMystery()} onClose={() => setWheelOpen(false)} />}</div>;
+  return <div className="chat-layout"><div className="chat-main"><div className="chat-intro"><div className="chat-intro-heading"><div><span className="eyebrow">YOUR FOOD COMPANION</span><h2>What are we in the mood for?</h2></div><div className="chat-header-actions"><button className="button outline" type="button" onClick={() => void startNewConversation()} disabled={busy || mysteryBusy} aria-label="Start a new conversation">＋ New conversation</button><button className="button dark spin-wheel-trigger" type="button" onClick={() => setWheelOpen(true)} disabled={busy || mysteryBusy} aria-label="Spin the Wheel">✦ Spin the Wheel</button></div></div><p>Ask naturally. I’ll handle the search, constraints and the details.</p><div className="suggestions">{['Something spicy under ₹300', 'Jain-friendly dinner without peanuts', 'Show my cart'].map(s => <button key={s} onClick={() => void send(s)}>{s} <span>↗</span></button>)}</div></div><div className="chat-thread" ref={threadRef} aria-label="Chat messages">{messages.map((m, i) => <div className={`message-row ${m.role}`} key={i}><div className="avatar">{m.role === 'assistant' ? '✦' : 'Y'}</div><div className="message-bubble">{m.activities && <ActivityStrip activities={m.activities} />}{m.role === 'assistant' && <button className="speaker-button" type="button" onClick={() => speakText(m.text)} aria-label="Read Twiggy's message aloud">🔊</button>}<p>{m.text}</p>{m.catalog && <ChatCatalogCards groups={m.catalog} onAdd={addDisplayedDish} onAsk={dish => setInput(`Tell me more about ${dish.name}`)} busyDishId={addingDishId} />}{m.menu && <MysteryMenuCard menu={m.menu} onAdd={addDisplayedDish} onAsk={dish => setInput(`Tell me more about ${dish.name}`)} busyDishId={addingDishId} />}{m.preview && <PreviewCard preview={m.preview} onConfirm={() => void confirm(m.preview!)} busy={busy} />}</div></div>)}{profileForm && <div className="message-row assistant"><div className="avatar">✦</div><div className="message-bubble">{profileForm.kind === 'allergens' ? <AllergyChatForm initial={user.allergens} busy={profileFormBusy} error={profileFormError} onSave={allergens => void saveProfileForm({ allergens })} /> : <AddressChatForm initial={user.address} busy={profileFormBusy} error={profileFormError} onSave={address => void saveProfileForm({ address })} />}</div></div>}{busy && <div className="message-row assistant"><div className="avatar">✦</div><div className="typing"><i /><i /><i /></div></div>}</div>{error && <div className="error-banner">{error}{failedMessage && <button className="text-button" onClick={() => void send(failedMessage, false)}>Retry</button>}</div>}<form className="chat-composer" onSubmit={e => { e.preventDefault(); void send(); }}><input value={input} onChange={e => setInput(e.target.value)} placeholder="Tell Twiggy what you feel like eating…" aria-label="Message Twiggy" /><button className={listening ? 'voice-button listening' : 'voice-button'} type="button" onClick={toggleVoiceInput} disabled={busy} aria-label={listening ? 'Stop listening' : 'Speak to Twiggy'} aria-pressed={listening}>{listening ? '■' : '🎙'}</button><button className="send-button" disabled={busy || !input.trim()} aria-label="Send message">↑</button></form><p className="composer-note">Tap the mic to speak in English or Hinglish. Twiggy can reply aloud while you keep your hands free.</p></div><aside className="chat-aside"><div className="aside-card genie-card"><div className="genie-spark">✦</div><h3>Smart by design</h3><p>Diet-aware, allergen-conscious and always transparent about your total.</p><div className="mini-rule" /><span className="status-dot" /> <small>Backend guardrails active</small></div><div className="aside-card"><span className="eyebrow">QUICK START</span><h3>Try saying…</h3><button className="quick-link" onClick={() => void send('Find vegetarian restaurants near me within my budget')}>Find vegetarian restaurants <span>→</span></button><button className="quick-link" onClick={() => void send('Add two dishes')}>Add two dishes <span>→</span></button><button className="quick-link" onClick={() => void send('Preview my order')}>Preview my order <span>→</span></button></div></aside>{wheelOpen && <MysteryWheel busy={mysteryBusy} onSpin={() => void spinMystery()} onClose={() => setWheelOpen(false)} />}</div>;
+}
+
+type MealQuizAnswers = {
+  mood: string;
+  hunger: string;
+  cuisines: string[];
+  spice: string;
+  meal: string;
+  budget: number;
+  priority: string;
+};
+
+type MealCombo = {
+  restaurant: Restaurant;
+  dishes: Dish[];
+  total: number;
+  etaMinutes: number | null;
+  reason: string;
+};
+
+const mealQuizQuestions = [
+  { key: 'mood', title: 'What kind of food mood are you in?', subtitle: 'Pick the feeling you want on your plate.', multi: false, options: [['comforting', 'Comforting', 'A warm, familiar favourite', '☁'], ['fresh', 'Fresh & light', 'Bright, easy and not too heavy', '✿'], ['celebratory', 'Treat myself', 'Something that feels a little special', '✦'], ['adventurous', 'Surprise me', 'A delicious detour from the usual', '✧']] },
+  { key: 'hunger', title: 'How hungry are you?', subtitle: 'This helps size your meal combination.', multi: false, options: [['light', 'Just peckish', 'One satisfying dish is enough', '◌'], ['regular', 'Properly hungry', 'A balanced two-dish meal', '◒'], ['hungry', 'Very hungry', 'Bring on a generous spread', '◉']] },
+  { key: 'cuisines', title: 'Which cravings are calling?', subtitle: 'Choose one or more; we’ll look across real menus.', multi: true, options: [['South Indian', 'South Indian', 'Dosa, vada and comforting classics', '🥥'], ['North Indian', 'North Indian', 'Rich, fragrant and homely', '🍛'], ['Chinese', 'Chinese', 'Wok-tossed favourites', '🥢'], ['Street Food', 'Street food', 'Fun, punchy and snackable', '🥙'], ['Desserts', 'Desserts', 'End on a sweet note', '🍮']] },
+  { key: 'spice', title: 'How much fire can you handle?', subtitle: 'We’ll keep the dish-level spice filter honest.', multi: false, options: [['1', 'Gentle', 'Keep it mild', '🌿'], ['3', 'Balanced', 'A little kick is perfect', '🌶'], ['5', 'Bring the heat', 'I want the spiciest eligible picks', '🔥']] },
+  { key: 'meal', title: 'What are we building?', subtitle: 'Choose the moment this meal is for.', multi: false, options: [['breakfast', 'Breakfast', 'Start the day deliciously', '☀'], ['lunch', 'Lunch', 'A midday reset', '◫'], ['dinner', 'Dinner', 'Wind down with a proper meal', '☾'], ['snack', 'Snack attack', 'A little something in between', '✦']] },
+  { key: 'budget', title: 'What’s your happy spend?', subtitle: 'Your complete combination will stay within this amount.', multi: false, options: [['250', 'Under ₹250', 'A clever, cosy pick', '₹'], ['400', 'Under ₹400', 'Room for a fuller meal', '₹₹'], ['600', 'Under ₹600', 'Let’s make it memorable', '₹₹₹']] },
+  { key: 'priority', title: 'What should Twiggy optimise for?', subtitle: 'The final nudge for your personalised shortlist.', multi: false, options: [['beloved', 'Most-loved', 'Prioritise stronger ratings', '★'], ['quick', 'Quickest', 'Prioritise the lowest verified ETA', '⌁'], ['discover', 'A discovery', 'Show me a new-feeling option', '✧']] },
+] as const;
+
+function PerfectMealView({ user, onCartChange, onOpenChat }: { user: User; onCartChange: (cart: Cart | null) => void; onOpenChat: (prompt: string) => void }) {
+  const [step, setStep] = useState(0);
+  const [answers, setAnswers] = useState<MealQuizAnswers>({ mood: '', hunger: '', cuisines: [], spice: '', meal: '', budget: user.defaultBudget || 400, priority: '' });
+  const [combos, setCombos] = useState<MealCombo[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [busyCombo, setBusyCombo] = useState<number>();
+  const [error, setError] = useState('');
+
+  // Results use a sentinel step after the last question; keep question-derived
+  // state safe while the result branch renders.
+  const question = mealQuizQuestions[Math.min(step, mealQuizQuestions.length - 1)];
+  const selected = question.key === 'cuisines' ? answers.cuisines : String(answers[question.key as keyof MealQuizAnswers] ?? '');
+  const canContinue = Array.isArray(selected) ? selected.length > 0 : Boolean(selected);
+  function choose(value: string) {
+    if (question.key === 'cuisines') {
+      setAnswers(old => ({ ...old, cuisines: old.cuisines.includes(value) ? old.cuisines.filter(item => item !== value) : [...old.cuisines, value] }));
+      return;
+    }
+    setAnswers(old => ({ ...old, [question.key]: question.key === 'budget' ? Number(value) : value }));
+  }
+  async function reveal() {
+    setBusy(true); setError('');
+    try {
+      const cuisines = answers.cuisines.length > 0 ? answers.cuisines : [undefined];
+      const maxSpice = answers.spice && answers.spice !== '5' ? Number(answers.spice) : undefined;
+      const searches = await Promise.all(cuisines.map(cuisine => api.search(new URLSearchParams({ city: user.city, open_only: 'true', budget: String(answers.budget), ...(cuisine ? { cuisine } : {}) }).toString())));
+      const restaurants = [...new Map(searches.flatMap(result => result.restaurants).map(result => [result.restaurant.id, result])).values()]
+        .sort((a, b) => answers.priority === 'quick'
+          ? (a.eta.etaMinutes ?? Number.MAX_SAFE_INTEGER) - (b.eta.etaMinutes ?? Number.MAX_SAFE_INTEGER)
+          : b.restaurant.rating - a.restaurant.rating)
+        .slice(0, 12);
+      const menus = await Promise.all(restaurants.map(async result => ({ result, menu: await api.menu(result.restaurant.id, new URLSearchParams({ max_price: String(answers.budget), ...(maxSpice !== undefined ? { max_spice: String(maxSpice) } : {}) }).toString()) })));
+      const desiredCount = answers.hunger === 'hungry' ? 3 : answers.hunger === 'regular' ? 2 : 1;
+      const next = menus.map(({ result, menu }) => {
+        // Search results already contain the same database-backed eligible dishes;
+        // use them as a safe fallback if a menu response is temporarily empty.
+        const availableDishes = menu.dishes.length > 0 ? menu.dishes : (result.dishes ?? []).filter(dish => maxSpice === undefined || dish.spice_level <= maxSpice);
+        const picked = selectMealDishes(availableDishes, answers.budget, desiredCount, answers.priority as 'beloved' | 'quick' | 'discover', answers.spice === '5');
+        if (picked.length === 0) return undefined;
+        return { restaurant: menu.restaurant, dishes: picked, total: picked.reduce((sum, dish) => sum + dish.price, 0), etaMinutes: result.eta.etaMinutes, reason: `A ${answers.mood} ${answers.meal} pick that fits your ₹${answers.budget} budget. The menu was checked against your saved ${user.diet} profile and allergies before it was suggested.` };
+      }).filter((combo): combo is MealCombo => Boolean(combo)).slice(0, 3);
+      if (next.length === 0) throw new Error('I could not find a complete menu combination within those answers. Try a wider budget or another craving.');
+      setCombos(next); setStep(mealQuizQuestions.length);
+    } catch (e) { setError(e instanceof Error ? e.message : 'The meal quiz could not find a verified combination'); }
+    finally { setBusy(false); }
+  }
+  async function addCombo(combo: MealCombo, index: number) {
+    setBusyCombo(index); setError('');
+    try { let latest: Cart | null = null; for (const dish of combo.dishes) latest = (await api.add(dish.id, 1)).cart; onCartChange(latest); }
+    catch (e) { setError(e instanceof Error ? e.message : 'That meal could not be added; the backend kept your cart safe'); }
+    finally { setBusyCombo(undefined); }
+  }
+  function restart() { setStep(0); setCombos([]); setError(''); setAnswers({ mood: '', hunger: '', cuisines: [], spice: '', meal: '', budget: user.defaultBudget || 400, priority: '' }); }
+  if (combos.length > 0) return <div className="perfect-meal-view"><div className="perfect-meal-hero"><span className="eyebrow">YOUR FOOD PERSONALITY, SERVED</span><h2>Your perfect meal is ready.</h2><p>Every dish below comes from a real open restaurant menu and was checked against your profile.</p></div>{error && <div className="error-banner">{error}</div>}<div className="meal-combo-grid">{combos.map((combo, index) => <article className="meal-combo-card" key={combo.restaurant.id}><div className="meal-combo-top"><span className="meal-combo-number">0{index + 1}</span><div><span className="eyebrow">PERSONALISED PICK</span><h3>{combo.restaurant.name}</h3><p>{combo.restaurant.cuisine} · ★ {combo.restaurant.rating.toFixed(1)} · {combo.etaMinutes === null ? 'ETA unavailable until an address is saved' : `ETA ${combo.etaMinutes} min`}</p></div></div><div className="meal-combo-dishes">{combo.dishes.map(dish => <div key={dish.id}><span>{dish.name}</span><strong>{money(dish.price)}</strong></div>)}</div><div className="meal-combo-total"><span>Total</span><strong>{money(combo.total)}</strong></div><p className="meal-combo-reason">✦ {combo.reason}</p><div className="meal-combo-actions"><button className="button primary" onClick={() => void addCombo(combo, index)} disabled={busyCombo !== undefined}>{busyCombo === index ? 'Adding…' : 'Add entire meal'}</button><button className="text-button" onClick={() => onOpenChat(`Customise the ${combo.restaurant.name} meal for me`)}>Customise in chat</button></div></article>)}</div><div className="perfect-meal-footer"><button className="button outline" onClick={restart}>↻ Play again</button><span className="muted">Want to tweak it? Ask Twiggy by text or voice.</span></div></div>;
+  return <div className="perfect-meal-view"><div className="perfect-meal-hero"><span className="eyebrow">BUILD MY PERFECT MEAL · {step + 1}/{mealQuizQuestions.length}</span><h2>Let’s make a little food magic.</h2><p>Answer a few playful questions and Twiggy will build a real, profile-safe meal shortlist.</p></div><div className="meal-progress" aria-label={`Question ${step + 1} of ${mealQuizQuestions.length}`}>{mealQuizQuestions.map((_, index) => <i className={index <= step ? 'active' : ''} key={index} />)}</div><section className="meal-question-card"><div className="meal-question-heading"><button className="back-button" type="button" onClick={() => setStep(current => Math.max(0, current - 1))} disabled={step === 0}>← Back</button><span>{step + 1} of {mealQuizQuestions.length}</span></div><h3>{question.title}</h3><p>{question.subtitle}</p><div className="meal-option-grid">{question.options.map(([value, label, description, icon]) => { const isSelected = Array.isArray(selected) ? selected.includes(value) : selected === value; return <button type="button" className={isSelected ? 'meal-option selected' : 'meal-option'} key={value} onClick={() => choose(value)}><span className="meal-option-icon">{icon}</span><span><strong>{label}</strong><small>{description}</small></span>{isSelected && <b>✓</b>}</button>; })}</div>{error && <div className="error-banner">{error}</div>}<div className="meal-question-footer"><span className="muted">{question.multi ? 'Choose as many as you like' : 'Choose one to continue'}</span><button className="button primary" type="button" disabled={!canContinue || busy} onClick={() => step === mealQuizQuestions.length - 1 ? void reveal() : setStep(current => current + 1)}>{busy ? 'Finding your matches…' : step === mealQuizQuestions.length - 1 ? 'Reveal my meal ✦' : 'Next →'}</button></div></section></div>;
 }
 
 function ExploreView({ onCartChange }: { onCartChange: (cart: Cart | null) => void }) {
-  const [results, setResults] = useState<SearchResult[]>([]); const [query, setQuery] = useState({ cuisine: '', max_eta: '', max_price: '' }); const [selected, setSelected] = useState<{ restaurant: Restaurant; dishes: Dish[] }>(); const [loading, setLoading] = useState(false); const [notice, setNotice] = useState('');
+  const [results, setResults] = useState<SearchResult[]>([]); const [query, setQuery] = useState({ cuisine: '', max_eta: '', max_price: '' }); const [selected, setSelected] = useState<{ restaurant: Restaurant; dishes: Dish[] }>(); const [loading, setLoading] = useState(false); const [notice, setNotice] = useState(''); const [addedDishId, setAddedDishId] = useState<string>();
   async function search() { setLoading(true); setNotice(''); try { const params = new URLSearchParams({ open_only: 'true' }); if (query.cuisine) params.set('cuisine', query.cuisine); if (query.max_eta) params.set('max_eta', query.max_eta); if (query.max_price) params.set('budget', query.max_price); setResults((await api.search(params.toString())).restaurants); } catch (e) { setNotice(e instanceof Error ? e.message : 'Search failed'); } finally { setLoading(false); } }
   useEffect(() => { void search(); }, []);
   async function openMenu(id: string) { try { setSelected(await api.menu(id)); } catch (e) { setNotice(e instanceof Error ? e.message : 'Menu unavailable'); } }
-  async function add(dish: Dish) { try { const result = await api.add(dish.id, 1); onCartChange(result.cart); setNotice(`${dish.name} added to your cart`); } catch (e) { setNotice(e instanceof Error ? e.message : 'Could not add that dish'); } }
-  return <div className="explore-view"><div className="section-heading"><div><span className="eyebrow">DISCOVER</span><h2>Find your next favourite</h2><p className="muted">Curated by your profile, ranked by rating and ETA.</p></div><button className="button outline" onClick={() => void search()}>↻ Refresh</button></div><div className="filter-bar"><input placeholder="Cuisine e.g. South Indian" value={query.cuisine} onChange={e => setQuery({ ...query, cuisine: e.target.value })} /><input type="number" placeholder="Max budget ₹" value={query.max_price} onChange={e => setQuery({ ...query, max_price: e.target.value })} /><input type="number" placeholder="Max ETA min" value={query.max_eta} onChange={e => setQuery({ ...query, max_eta: e.target.value })} /><button className="button dark" onClick={() => void search()}>Search</button></div>{notice && <div className="notice">{notice}</div>}{loading ? <div className="loading-grid">{[1, 2, 3].map(i => <div className="skeleton" key={i} />)}</div> : <div className="restaurant-grid">{results.map(result => <article className="restaurant-card" key={result.restaurant.id} onClick={() => void openMenu(result.restaurant.id)}><div className="restaurant-image"><span>{result.restaurant.cuisine.slice(0, 1)}</span><label>{result.restaurant.is_open ? 'OPEN' : 'CLOSED'}</label></div><div className="card-body"><div className="card-title"><h3>{result.restaurant.name}</h3><span className="rating">★ {result.restaurant.rating.toFixed(1)}</span></div><p>{result.restaurant.cuisine} · {result.restaurant.city}</p><div className="card-meta"><span>⌁ {result.eta.etaMinutes ?? '—'} min</span><span>{'₹'.repeat(result.restaurant.price_band)}</span><button onClick={e => { e.stopPropagation(); void openMenu(result.restaurant.id); }}>View menu →</button></div></div></article>)}</div>}{selected && <div className="modal-backdrop" onClick={() => setSelected(undefined)}><div className="menu-modal" onClick={e => e.stopPropagation()}><button className="modal-close" onClick={() => setSelected(undefined)}>×</button><span className="eyebrow">{selected.restaurant.cuisine.toUpperCase()}</span><h2>{selected.restaurant.name}</h2><p className="muted">{selected.restaurant.description}</p><VisualDishGrid dishes={selected.dishes} cuisine={selected.restaurant.cuisine} onAdd={add} onAsk={dish => setNotice(`Ask Twiggy in chat about ${dish.name}.`)} /></div></div>}</div>;
+  async function add(dish: Dish) { try { const result = await api.add(dish.id, 1); onCartChange(result.cart); setAddedDishId(dish.id); setNotice(`${dish.name} added to your cart · quantity ${result.cart.items.find(item => item.dishId === dish.id)?.quantity || 1}`); } catch (e) { setNotice(e instanceof Error ? e.message : 'Could not add that dish'); } }
+  return <div className="explore-view"><div className="section-heading"><div><span className="eyebrow">DISCOVER</span><h2>Find your next favourite</h2><p className="muted">Curated by your profile, ranked by rating and ETA.</p></div><button className="button outline" onClick={() => void search()}>↻ Refresh</button></div><div className="filter-bar"><input placeholder="Cuisine e.g. South Indian" value={query.cuisine} onChange={e => setQuery({ ...query, cuisine: e.target.value })} /><input type="number" placeholder="Max budget ₹" value={query.max_price} onChange={e => setQuery({ ...query, max_price: e.target.value })} /><input type="number" placeholder="Max ETA min" value={query.max_eta} onChange={e => setQuery({ ...query, max_eta: e.target.value })} /><button className="button dark" onClick={() => void search()}>Search</button></div>{notice && <div className="notice">{notice}</div>}{loading ? <div className="loading-grid">{[1, 2, 3].map(i => <div className="skeleton" key={i} />)}</div> : <div className="restaurant-grid">{results.map(result => <article className="restaurant-card" key={result.restaurant.id} onClick={() => void openMenu(result.restaurant.id)}><div className="restaurant-image"><span>{result.restaurant.cuisine.slice(0, 1)}</span><label>{result.restaurant.is_open ? 'OPEN' : 'CLOSED'}</label></div><div className="card-body"><div className="card-title"><h3>{result.restaurant.name}</h3><span className="rating">★ {result.restaurant.rating.toFixed(1)}</span></div><p>{result.restaurant.cuisine} · {result.restaurant.city}</p><div className="card-meta"><span>⌁ {result.eta.etaMinutes ?? '—'} min</span><span>{'₹'.repeat(result.restaurant.price_band)}</span><button onClick={e => { e.stopPropagation(); void openMenu(result.restaurant.id); }}>View menu →</button></div></div></article>)}</div>}{selected && <div className="modal-backdrop" onClick={() => setSelected(undefined)}><div className="menu-modal" onClick={e => e.stopPropagation()}><button className="modal-close" onClick={() => setSelected(undefined)}>×</button><span className="eyebrow">{selected.restaurant.cuisine.toUpperCase()}</span><h2>{selected.restaurant.name}</h2><p className="muted">{selected.restaurant.description}</p><VisualDishGrid dishes={selected.dishes} cuisine={selected.restaurant.cuisine} addedDishId={addedDishId} onAdd={add} onAsk={dish => setNotice(`Ask Twiggy in chat about ${dish.name}.`)} /></div></div>}</div>;
 }
 
 function CartView({ cart, onCartChange, onOrdersChange }: { cart: Cart | null; onCartChange: (cart: Cart | null) => void; onOrdersChange: () => void }) {
@@ -477,14 +671,15 @@ function ProfileView({ user, onUpdate }: { user: User; onUpdate: (u: User) => vo
 function App() {
   const initialGroupToken = typeof window === 'undefined' ? '' : new URLSearchParams(window.location.search).get('groupToken') || '';
   const [user, setUser] = useState<User | null>(null);
-  const [tab, setTab] = useState<'chat' | 'explore' | 'cart' | 'orders' | 'group' | 'profile'>(initialGroupToken ? 'group' : 'chat');
+  const [showLanding, setShowLanding] = useState(true);
+  const [tab, setTab] = useState<'chat' | 'explore' | 'meal' | 'cart' | 'orders' | 'group' | 'profile'>(initialGroupToken ? 'group' : 'chat');
   const [cart, setCart] = useState<Cart | null>(null); const [orders, setOrders] = useState<Order[]>([]); const [booting, setBooting] = useState(true); const [error, setError] = useState('');
   async function refreshCart() { try { setCart((await api.cart()).cart); } catch { /* session errors are handled by the visible auth boundary */ } }
   async function refreshOrders() { try { setOrders((await api.orders()).orders); } catch { /* keep existing view */ } }
   useEffect(() => { if (!api.token) { setBooting(false); return; } Promise.all([api.me(), api.cart(), api.orders()]).then(([me, cartResult, orderResult]) => { setUser(me.user); setCart(cartResult.cart); setOrders(orderResult.orders); }).catch(e => { api.logout(); setError(e instanceof Error ? e.message : 'Session expired'); }).finally(() => setBooting(false)); }, []);
-  if (booting) return <div className="boot"><span className="brand-mark">✦</span><div className="typing"><i /><i /><i /></div></div>;
-  if (!user) return <><AuthScreen onAuth={u => { setUser(u); void refreshCart(); void refreshOrders(); }} />{error && <div className="toast">{error}</div>}</>;
-  return <div className="app-shell"><header className="topbar"><button className="mobile-menu" onClick={() => setTab(tab === 'chat' ? 'explore' : 'chat')}>☰</button><button className="brand brand-button" onClick={() => setTab('chat')}><span className="brand-mark">✦</span> Twiggy <em>Genie</em></button><nav><button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>Genie</button><button className={tab === 'explore' ? 'active' : ''} onClick={() => setTab('explore')}>Explore</button><button className={tab === 'cart' ? 'active' : ''} onClick={() => setTab('cart')}>Cart {cart?.items.length ? <b>{cart.items.length}</b> : null}</button><button className={tab === 'group' ? 'active' : ''} onClick={() => setTab('group')}>Group</button><button className={tab === 'orders' ? 'active' : ''} onClick={() => { setTab('orders'); void refreshOrders(); }}>Orders</button></nav><div className="user-menu"><button className="user-avatar" onClick={() => setTab('profile')}>{initials(user)}</button><span>{user.name || 'You'}</span><button className="logout" onClick={() => { api.logout(); setUser(null); }}>↪</button></div></header><main className={`content ${tab === 'chat' ? 'content-chat' : ''}`}>{tab === 'chat' && <div hidden={tab !== 'chat'}><ChatView userId={user.id} user={user} onCartChange={c => setCart(c)} onOrdersChange={() => void refreshOrders()} onProfileChange={updatedUser => setUser(updatedUser)} /></div>}{tab === 'explore' && <ExploreView onCartChange={c => setCart(c)} />}{tab === 'cart' && <CartView cart={cart} onCartChange={c => setCart(c)} onOrdersChange={() => { void refreshOrders(); void refreshCart(); }} />}{tab === 'group' && <GroupOrderView user={user} initialToken={initialGroupToken} />}{tab === 'orders' && <OrdersView orders={orders} onRefresh={() => void refreshOrders()} />}{tab === 'profile' && <ProfileView user={user} onUpdate={u => { setUser(u); }} />}</main></div>;
+  if (booting) return <Loader />;
+  if (!user) return showLanding ? <LandingPage onStart={() => setShowLanding(false)} /> : <><AuthScreen onAuth={u => { setUser(u); void refreshCart(); void refreshOrders(); }} />{error && <div className="toast">{error}</div>}</>;
+  return <div className="app-shell"><header className="topbar"><button className="mobile-menu" onClick={() => setTab(tab === 'chat' ? 'explore' : 'chat')}>☰</button><button className="brand brand-button" onClick={() => setTab('chat')}><span className="brand-mark">✦</span> Twiggy <em>Genie</em></button><nav><button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>Genie</button><button className={tab === 'explore' ? 'active' : ''} onClick={() => setTab('explore')}>Explore</button><button className={tab === 'meal' ? 'active' : ''} onClick={() => setTab('meal')}>Perfect Meal</button><button className={tab === 'cart' ? 'active' : ''} onClick={() => setTab('cart')}>Cart {cart?.items.length ? <b>{cart.items.length}</b> : null}</button><button className={tab === 'group' ? 'active' : ''} onClick={() => setTab('group')}>Group</button><button className={tab === 'orders' ? 'active' : ''} onClick={() => { setTab('orders'); void refreshOrders(); }}>Orders</button></nav><div className="user-menu"><button className="user-avatar" onClick={() => setTab('profile')}>{initials(user)}</button><span>{user.name || 'You'}</span><button className="logout" onClick={() => { api.logout(); setUser(null); }}>↪</button></div></header><main className={`content ${tab === 'chat' ? 'content-chat' : ''}`}>{tab === 'chat' && <div hidden={tab !== 'chat'}><ChatView userId={user.id} user={user} onCartChange={c => setCart(c)} onOrdersChange={() => void refreshOrders()} onProfileChange={updatedUser => setUser(updatedUser)} /></div>}{tab === 'explore' && <ExploreView onCartChange={c => setCart(c)} />}{tab === 'meal' && <PerfectMealView user={user} onCartChange={c => setCart(c)} onOpenChat={prompt => { localStorage.setItem('twiggy_chat_prefill', prompt); setTab('chat'); }} />}{tab === 'cart' && <CartView cart={cart} onCartChange={c => setCart(c)} onOrdersChange={() => { void refreshOrders(); void refreshCart(); }} />}{tab === 'group' && <GroupOrderView user={user} initialToken={initialGroupToken} />}{tab === 'orders' && <OrdersView orders={orders} onRefresh={() => void refreshOrders()} />}{tab === 'profile' && <ProfileView user={user} onUpdate={u => { setUser(u); }} />}</main></div>;
 }
 
 // React's strict mode is intentionally omitted here: the API state is user-scoped and

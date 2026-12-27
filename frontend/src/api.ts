@@ -9,7 +9,7 @@ export interface User {
 }
 export interface Dish { id: string; name: string; veg_type: string; jain_friendly: boolean; allergens: string[]; price: number; prep_minutes: number; spice_level: number; rating: number; }
 export interface Restaurant { id: string; name: string; city: string; cuisine: string; description: string; rating: number; price_band: number; is_open: boolean; }
-export interface SearchResult { restaurant: Restaurant; eta: { etaMinutes: number | null; distanceKm: number | null; travelMinutes: number | null; blockingIssue?: string | null } }
+export interface SearchResult { restaurant: Restaurant; eta: { etaMinutes: number | null; distanceKm: number | null; travelMinutes: number | null; blockingIssue?: string | null }; dishes?: Dish[] }
 export interface Cart { id: string; restaurantId: string; restaurant: Restaurant; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number; prepMinutes: number }>; subtotal: number; eta: { etaMinutes: number | null; blockingIssue?: string | null } }
 export interface Preview { confirmationId: string; expiresAt: string; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number }>; total: number; subtotal: number; deliveryFee: number; etaMinutes: number; deliveryAddress: { city: string } }
 export interface Order { orderId: string; status: string; total: number; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number }>; restaurantSnapshot: Restaurant; statusHistory: Array<{ status: string; at: string }>; etaMinutes: number; }

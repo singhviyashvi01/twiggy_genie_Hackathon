@@ -57,4 +57,5 @@ export const api = {
   cancel: (id: string) => request<{ order: Order }>(`/api/orders/${id}/cancel`, { method: 'POST', body: '{}' }),
   simulate: (id: string) => request<{ order: Order }>(`/api/orders/${id}/simulate`, { method: 'POST', body: '{}' }),
   chat: (message: string, conversationId?: string, signal?: AbortSignal) => request<{ conversationId: string; reply: string; activities: Array<{ tool: string; ok: boolean }>; toolResults: ToolResult[]; user?: User }>('/api/agent/chat', { method: 'POST', body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}) }), signal }),
+  resetConversation: (conversationId: string) => request<void>(`/api/agent/conversations/${conversationId}`, { method: 'DELETE' }),
 };

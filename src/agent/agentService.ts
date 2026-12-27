@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { AppError } from '../errors/AppError';
@@ -12,6 +13,10 @@ const MAX_TURNS = 8;
 const MAX_CONTEXT_MESSAGES = 12;
 const CONFIRMATION_YES = /^(yes|yeah|yep|confirm|confirmed|go ahead|do it|proceed|place (?:it|the order)|please place(?: it| the order)?)[.!\s]*$/i;
 const CONFIRMATION_NO = /^(no|nope|cancel|don't|do not|not now|never mind|nevermind)[.!\s]*$/i;
+
+function logAgentTiming(event: string, started: number, fields: Record<string, unknown> = {}): void {
+  console.info(JSON.stringify({ event, durationMs: Math.round(performance.now() - started), ...fields }));
+}
 
 export function explicitBudgetFromMessage(message: string): number | undefined {
   const matches = [...message.matchAll(/(?:₹|rs\.?|inr)\s*([0-9][0-9,]*)|([0-9][0-9,]*)\s*(?:rupees|rs\.?)|(?:under|below|less\s+than|up\s+to|at\s+most|no\s+more\s+than)\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*)(?!\s*(?:minutes?|mins?|min)\b)/gi)]
@@ -51,8 +56,8 @@ export function multiDishConstraintsFromMessage(message: string): MultiDishConst
 }
 
 export function explicitEtaLimitFromMessage(message: string): number | undefined {
-  const match = message.match(/(?:within|under|below|less than|at most|no more than|in|arrive(?:s|d)? within|eta(?: of)?)[^0-9]{0,24}([0-9]{1,4})\s*(?:minutes?|mins?)(?:\b|$)/i);
-  const value = match ? Number(match[1]) : undefined;
+  const matches = [...message.matchAll(/(?:within|under|below|less than|at most|no more than|in|arrive(?:s|d)? within|eta(?: of)?)[^0-9]{0,24}([0-9]{1,4})\s*(?:minutes?|mins?)(?:\b|$)/gi)];
+  const value = matches.length > 0 ? Number(matches.at(-1)![1]) : undefined;
   return value !== undefined && Number.isInteger(value) && value > 0 && value <= 1440 ? value : undefined;
 }
 
@@ -164,7 +169,9 @@ function cartSpiceLevel(value: unknown): number | undefined {
 
 interface ConversationCatalogContext {
   restaurantId?: string;
+  restaurantIds: string[];
   dishIds: Set<string>;
+  dishId?: string;
   spiceLevel?: number;
 }
 
@@ -178,7 +185,7 @@ function parseToolJson(content: string | undefined): unknown {
 }
 
 function latestCatalogContext(messages: AgentMessage[]): ConversationCatalogContext {
-  const context: ConversationCatalogContext = { dishIds: new Set<string>() };
+  const context: ConversationCatalogContext = { restaurantIds: [], dishIds: new Set<string>() };
   for (const message of [...messages].reverse()) {
     if (message.role !== 'tool' || !message.content) continue;
     const value = parseToolJson(message.content);
@@ -191,12 +198,18 @@ function latestCatalogContext(messages: AgentMessage[]): ConversationCatalogCont
     if (message.name === 'view_cart' || message.name === 'add_to_cart') {
       const cart = data.cart;
       if (cart && typeof cart === 'object') {
-        if (typeof cart.restaurantId === 'string' && !context.restaurantId) context.restaurantId = cart.restaurantId;
+        if (typeof cart.restaurantId === 'string') {
+          context.restaurantId = cart.restaurantId;
+          context.restaurantIds = [cart.restaurantId];
+        }
         if (Array.isArray(cart.items)) {
           for (const item of cart.items) {
             if (!item || typeof item !== 'object') continue;
             const dishId = (item as { dishId?: unknown }).dishId;
-            if (typeof dishId === 'string') context.dishIds.add(dishId);
+            if (typeof dishId === 'string') {
+              context.dishIds.add(dishId);
+              context.dishId = dishId;
+            }
           }
         }
         if (context.spiceLevel === undefined) context.spiceLevel = cartSpiceLevel(value);
@@ -204,7 +217,7 @@ function latestCatalogContext(messages: AgentMessage[]): ConversationCatalogCont
         if (message.name === 'view_cart' || message.name === 'add_to_cart') break;
       }
     }
-    if (message.name === 'get_menu' && data.restaurant && typeof data.restaurant.id === 'string' && !context.restaurantId) {
+    if (message.name === 'get_menu' && data.restaurant && typeof data.restaurant.id === 'string') {
       context.restaurantId = data.restaurant.id;
     }
     if (message.name === 'search_restaurants' && Array.isArray(data.restaurants)) {
@@ -217,14 +230,55 @@ function latestCatalogContext(messages: AgentMessage[]): ConversationCatalogCont
           for (const dish of record.dishes) {
             if (!dish || typeof dish !== 'object') continue;
             const dishId = (dish as { id?: unknown }).id;
-            if (typeof dishId === 'string') context.dishIds.add(dishId);
+            if (typeof dishId === 'string') {
+              context.dishIds.add(dishId);
+              if (context.dishIds.size === 1) context.dishId = dishId;
+            }
           }
         }
       }
-      if (ids.length === 1 && !context.restaurantId) context.restaurantId = ids[0];
+      if (ids.length > 0 && context.restaurantIds.length === 0) {
+        context.restaurantIds = [...new Set(ids)];
+        if (context.restaurantIds.length === 1) context.restaurantId = context.restaurantIds[0];
+      }
     }
   }
   return context;
+}
+
+function selectedRestaurantIndex(message: string, context: ConversationCatalogContext): number | undefined {
+  const explicit = referencedRestaurantIndex(message, context.restaurantIds.length);
+  if (explicit !== undefined) return explicit;
+  if (context.restaurantId) {
+    const selected = context.restaurantIds.indexOf(context.restaurantId);
+    if (selected >= 0) return selected;
+  }
+  return context.restaurantIds.length === 1 ? 0 : undefined;
+}
+
+export function referencedRestaurantIndex(message: string, count: number): number | undefined {
+  if (count === 0) return undefined;
+  const lower = message.toLowerCase();
+  if (/\b(?:last|final)\s+(?:restaurant|place|one)\b/.test(lower)) return count - 1;
+  const ordinal = lower.match(/\b(first|1st|second|2nd|third|3rd)\s+(?:restaurant|place|one)\b/);
+  if (ordinal) {
+    const index = ({ first: 0, '1st': 0, second: 1, '2nd': 1, third: 2, '3rd': 2 } as Record<string, number>)[ordinal[1]];
+    return index < count ? index : undefined;
+  }
+  if (/\b(?:that|this|the)\s+(?:restaurant|place)\b/.test(lower)) return count === 1 ? 0 : undefined;
+  if (/\b(?:that|this)\s+one\b/.test(lower)) return count === 1 ? 0 : undefined;
+  return undefined;
+}
+
+function isQuantityUpdateRequest(message: string): boolean {
+  return /\b(?:make|change|set)\s+(?:it|that|this|the quantity)\s+(?:to\s+)?(?:two|2)\b|\bquantity\s+(?:to|=)\s*(?:two|2)\b/i.test(message);
+}
+
+export function isRestaurantScopedFollowUp(message: string): boolean {
+  return /\b(?:first|second|third|that|this|same)\s+(?:restaurant|place|one)\b/i.test(message)
+    || /\b(?:its|their)\s+(?:menu|dishes?|options?)\b/i.test(message)
+    || /\b(?:that|this)\s+one\b|\bshow\s+(?:it|that)\s+again\b/i.test(message)
+    || /\bcheapest\s+(?:dishes?|items?|options?)\b/i.test(message);
 }
 
 function latestCartSpiceLevel(messages: AgentMessage[]): number | undefined {
@@ -488,6 +542,7 @@ interface Conversation {
   catalogIntent: string;
   profileFingerprint: string;
   contextSummary: string;
+  catalogContext: ConversationCatalogContext;
 }
 
 function compactContextSummary(messages: AgentMessage[]): string {
@@ -557,8 +612,10 @@ function compactProviderToolValue(value: unknown, depth = 0): unknown {
     .map(([key, nested]) => [key, compactProviderToolValue(nested, depth + 1)]));
 }
 
-function hasMutationIntent(message: string): boolean {
-  return /\b(?:add|cart|buy|order|checkout|place|cancel|track|deliver)\b/i.test(message);
+export function hasMutationIntent(message: string): boolean {
+  // "delivery" is a search constraint, not a mutation. The word "order"
+  // already covers requests to place or modify an order.
+  return /\b(?:add|cart|buy|order|checkout|place|cancel|track)\b/i.test(message);
 }
 
 function isCatalogDiscoveryRequest(message: string): boolean {
@@ -644,6 +701,28 @@ function toolFailureMessage(result: McpToolResult): string {
   }
   const text = result.content.map((part) => part.type === 'text' ? part.text : '').filter(Boolean).join(' ').trim();
   return text.slice(0, 300) || 'The requested food operation was not completed.';
+}
+
+function conciseDiagnosticReason(diagnostic: SearchDiagnostic, message: string): string {
+  const code = diagnostic.code;
+  if (code === 'MissingDeliveryAddress') return 'ETA filtering could not be applied because a saved delivery address with valid coordinates is missing.';
+  if (code === 'BudgetRestriction') {
+    const budget = explicitBudgetFromMessage(message);
+    return budget !== undefined
+      ? `No verified candidate satisfied the ₹${budget} budget.`
+      : 'The available candidates exceeded the active budget.';
+  }
+  if (code === 'DietOrAllergenConflict') {
+    const lower = String(diagnostic.message ?? '').toLowerCase();
+    const allergen = DATASET_ALLERGENS.find((name) => lower.includes(name.replace('_', ' ')));
+    return allergen
+      ? `Matching dishes were excluded because they contain the restricted allergen ${allergen.replace('_', ' ')}.`
+      : 'Matching dishes were excluded by the saved diet or allergen restrictions.';
+  }
+  if (code === 'ClosedRestaurant') return 'Matching restaurants were closed and cannot be ordered from.';
+  if (code === 'SpiceRestriction') return 'Matching dishes did not meet the requested spice range.';
+  if (code === 'EtaRestriction') return 'Matching dishes exceeded the requested delivery-time limit.';
+  return typeof diagnostic.message === 'string' ? diagnostic.message : 'A requested catalog constraint was not satisfied.';
 }
 
 function previewConfirmation(result: McpToolResult): PendingConfirmation | null {
@@ -1080,13 +1159,20 @@ interface PreferenceConflict {
   explanation: string;
 }
 
+export function dietPreferenceConflicts(saved: AuthenticatedUser['diet'], requested: AuthenticatedUser['diet']): boolean {
+  // Jain is a stricter vegetarian-compatible query. It narrows the current
+  // search but does not conflict with a saved vegetarian preference.
+  if (saved === 'veg' && requested === 'jain') return false;
+  return saved !== requested;
+}
+
 function preferenceConflict(message: string, user: AuthenticatedUser, active?: PreferenceOverride): PreferenceConflict | null {
   const requestedDiet = requestedDietFromMessage(message, user);
   const requestedBudget = explicitBudgetFromMessage(message);
   const includedAllergens = requestedIncludedAllergens(message);
   const override: PreferenceOverride = {};
   const reasons: string[] = [];
-  if (requestedDiet !== user.diet && active?.diet !== requestedDiet) {
+  if (dietPreferenceConflicts(user.diet, requestedDiet) && active?.diet !== requestedDiet) {
     override.diet = requestedDiet;
     reasons.push(`your saved diet is ${user.diet}, but this request asks for ${requestedDiet}`);
   }
@@ -1276,6 +1362,10 @@ function filterSearchForPresentation(value: unknown): FilteredSearch {
 }
 
 export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = false, message = '', user?: AuthenticatedUser): string {
+  const rawRestaurants = value && typeof value === 'object' && Array.isArray((value as { restaurants?: unknown }).restaurants)
+    ? (value as { restaurants: AuthoritativeSearchResult[] }).restaurants
+    : [];
+  const rawDishCounts = new Map(rawRestaurants.map((candidate) => [String(candidate.restaurant?.id), candidate.dishes?.length ?? 0]));
   const filtered = filterSearchForPresentation(value);
   const intent = classifyAgentIntent(message);
   if (intent === 'exact_dish_lookup' || intent === 'factual_food_question') return formatFactualSearch(value, message);
@@ -1296,7 +1386,10 @@ export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = 
     }
     const blockingDiagnostics = filtered.diagnostics.filter((diagnostic) => diagnostic.code !== 'NoCatalogMatch');
     if (blockingDiagnostics.length > 0) {
-      const reasons = blockingDiagnostics.map((diagnostic) => `- ${diagnostic.message}`).join('\n');
+      const reasons = [...new Map(blockingDiagnostics.map((diagnostic) => [
+        diagnostic.code,
+        `- ${conciseDiagnosticReason(diagnostic, message)}`,
+      ])).values()].join('\n');
       const codes = new Set(blockingDiagnostics.map((diagnostic) => diagnostic.code));
       const missingProfile = blockingDiagnostics.find((diagnostic) => diagnostic.code === 'MissingProfileInformation');
       if (missingProfile) {
@@ -1374,7 +1467,12 @@ export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = 
       const etaText = typeof eta?.etaMinutes === 'number' && Number.isFinite(eta.etaMinutes)
         ? `ETA ${eta.etaMinutes} min`
         : `ETA unavailable${typeof eta?.blockingIssue === 'string' ? ` (${eta.blockingIssue})` : ''}`;
-      return `- ${restaurant!.name} (ID: ${restaurant!.id}) — ${restaurant!.cuisine}, ${restaurant!.city}\n  Rating ${restaurant!.rating}/5 · ${etaText}\n  Reason: matches the requested restaurant filters.`;
+      const priceText = typeof restaurant!.price_band === 'number'
+        ? `Price band ${restaurant!.price_band}`
+        : 'Price band unavailable';
+      const compatibleDishCount = rawDishCounts.get(String(restaurant!.id)) ?? 0;
+      const compatibilityText = `${compatibleDishCount} compatible dish${compatibleDishCount === 1 ? '' : 'es'}`;
+      return `- ${restaurant!.name} (ID: ${restaurant!.id}) — ${restaurant!.cuisine}, ${restaurant!.city}\n  ${priceText} · Rating ${restaurant!.rating}/5 · ${etaText} · ${compatibilityText}\n  Reason: matches the requested restaurant filters.`;
     });
   const allDishes = rankedResults.flatMap((result) => result.dishes ?? []);
   const requestedDiet = requestedDietFromMessage(message, user ?? {
@@ -1407,7 +1505,11 @@ export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = 
   const remaining = showDishes
     ? dishMatches.length - displayDishMatches.length
     : uniqueRestaurants.length - displayResults.length;
-  const heading = showDishes ? '## Verified dish recommendations' : '## Verified restaurants';
+  const heading = showDishes
+    ? '## Verified dish recommendations'
+    : /\b(?:compare|comparison|versus|vs\.?|better)\b/i.test(message)
+      ? '## Restaurant comparison'
+      : '## Verified restaurants';
   const closing = showDishes
     ? 'Tell me which dish looks best, and I can show its menu or add it to your cart.'
     : 'Tell me which restaurant you prefer, and I can show its menu.';
@@ -1456,6 +1558,7 @@ export class AgentService {
   constructor(private readonly provider: LlmProvider) {}
 
   async chat(user: AuthenticatedUser, mcpUrl: string, bearerToken: string, message: string, conversationId?: string): Promise<AgentReply> {
+    const requestStarted = performance.now();
     const id = conversationId ?? `conversation_${crypto.randomBytes(16).toString('hex')}`;
     let conversation = this.conversations.get(id);
     if (conversation && conversation.userId !== user.id) throw new AppError(404, 'NotFound', 'Conversation not found');
@@ -1469,6 +1572,7 @@ export class AgentService {
         catalogIntent: '',
         profileFingerprint: profileFingerprint(user),
         contextSummary: '',
+        catalogContext: { restaurantIds: [], dishIds: new Set<string>() },
       };
       this.conversations.set(id, conversation);
     } else {
@@ -1492,6 +1596,7 @@ export class AgentService {
     if (profileFields) {
       const reply = formatProfileFacts(user, profileFields);
       conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: reply });
+      logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
       return { conversationId: id, reply, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
     }
     const profileUpdate = profileUpdateFromMessage(message);
@@ -1501,53 +1606,61 @@ export class AgentService {
       conversation.profileFingerprint = profileFingerprint(savedUser);
       conversation.messages[0] = { role: 'system', content: systemPromptFor(savedUser) };
       conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: reply });
+      logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
       return { conversationId: id, reply, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 }, user: savedUser };
     }
     if (!this.provider.configured) throw new AppError(503, 'AgentUnavailable', 'The AI agent provider is not configured');
     let requestMessage = message;
+    // A confirmed diet/allergen/budget exception applies only to the request
+    // that asked for it. It is never persisted as a conversation-wide profile
+    // preference; the authenticated profile remains the source of truth.
+    let turnPreferenceOverride: PreferenceOverride | null = null;
     if (conversation.pendingPreferenceOverride) {
       if (CONFIRMATION_YES.test(message)) {
         const pending = conversation.pendingPreferenceOverride;
-        conversation.preferenceOverride = mergePreferenceOverrides(conversation.preferenceOverride, pending.override);
+        turnPreferenceOverride = pending.override;
         conversation.pendingPreferenceOverride = null;
         requestMessage = pending.message;
       } else if (CONFIRMATION_NO.test(message)) {
         conversation.pendingPreferenceOverride = null;
         const refusal = 'Understood. I kept your saved diet, allergen and budget preferences, so I did not run the conflicting request.';
         conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: refusal });
+        logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
         return { conversationId: id, reply: refusal, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
       } else {
         conversation.pendingPreferenceOverride = null;
       }
     }
     if (!conversation.pendingPreferenceOverride && !CONFIRMATION_YES.test(message)) {
-      const conflict = preferenceConflict(requestMessage, user, conversation.preferenceOverride ?? undefined);
+      const conflict = preferenceConflict(requestMessage, user);
       if (conflict) {
         conversation.pendingPreferenceOverride = { message: requestMessage, override: conflict.override };
         conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: conflict.explanation });
+        logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
         return { conversationId: id, reply: conflict.explanation, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
       }
     }
-    const effectiveUser: AuthenticatedUser = conversation.preferenceOverride
+    const effectiveUser: AuthenticatedUser = turnPreferenceOverride
       ? {
         ...user,
-        ...(conversation.preferenceOverride.diet ? { diet: conversation.preferenceOverride.diet } : {}),
-        ...(conversation.preferenceOverride.removeAllergens
-          ? { allergens: user.allergens.filter((allergen) => !conversation.preferenceOverride!.removeAllergens!.includes(normalizeAllergens([allergen])[0])) }
+        ...(turnPreferenceOverride.diet ? { diet: turnPreferenceOverride.diet } : {}),
+        ...(turnPreferenceOverride.removeAllergens
+          ? { allergens: user.allergens.filter((allergen) => !turnPreferenceOverride!.removeAllergens!.includes(normalizeAllergens([allergen])[0])) }
           : {}),
-        ...(conversation.preferenceOverride.budget !== undefined ? { defaultBudget: conversation.preferenceOverride.budget } : {}),
+        ...(turnPreferenceOverride.budget !== undefined ? { defaultBudget: turnPreferenceOverride.budget } : {}),
       }
       : user;
     conversation.messages[0] = {
       role: 'system',
       content: systemPromptFor(effectiveUser),
     };
-    const preferenceOverrideToken = conversation.preferenceOverride
-      ? createPreferenceOverrideToken(user.id, conversation.preferenceOverride)
+    const preferenceOverrideToken = turnPreferenceOverride
+      ? createPreferenceOverrideToken(user.id, turnPreferenceOverride)
       : undefined;
     if (isVagueSearchIntent(requestMessage, effectiveUser, conversation.catalogIntent)) {
       const clarification = 'What should I optimize for first—city, cuisine, diet/allergens, budget, or delivery time?';
       conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: clarification });
+      logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
       return { conversationId: id, reply: clarification, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
     }
     // MCP sessions are short-lived per turn; conversation context remains in this service.
@@ -1557,6 +1670,7 @@ export class AgentService {
     let tools: AgentTool[] = [];
     let registeredToolNames = new Set<string>();
     let mcpAvailable = true;
+    const mcpConnectStarted = performance.now();
     try {
       client = new Client({ name: 'twiggy-genie-agent', version: '6.0.0' });
       await client.connect(new StreamableHTTPClientTransport(new URL(mcpUrl), {
@@ -1572,9 +1686,11 @@ export class AgentService {
         function: { name: tool.name, description: tool.description, parameters: tool.inputSchema },
       }));
       registeredToolNames = new Set(tools.map((tool) => tool.function.name));
+      logAgentTiming('mcp_connect', mcpConnectStarted, { toolCount: tools.length });
     } catch (error) {
       mcpAvailable = false;
       tools = [];
+      logAgentTiming('mcp_connect', mcpConnectStarted, { ok: false });
       // Do not include URLs, bearer tokens, or upstream response bodies in logs.
       console.warn(JSON.stringify({ event: 'mcp_unavailable', error: error instanceof Error ? error.message.slice(0, 160) : 'connection failed' }));
       try { await client?.close(); } catch { /* best effort */ }
@@ -1584,7 +1700,7 @@ export class AgentService {
       const pendingAtTurnStart = conversation.pendingConfirmation;
       let pendingForPlacement = pendingAtTurnStart;
       if (CONFIRMATION_NO.test(message)) conversation.pendingConfirmation = null;
-      let catalogContext = latestCatalogContext(conversation.messages);
+      let catalogContext = conversation.catalogContext ?? latestCatalogContext(conversation.messages);
       const previousMessages = conversation.messages.slice(1);
       if (previousMessages.length > MAX_CONTEXT_MESSAGES) {
         conversation.contextSummary = compactContextSummary(previousMessages.slice(0, -MAX_CONTEXT_MESSAGES));
@@ -1620,7 +1736,9 @@ export class AgentService {
         : compactProviderMessages(conversation!, mcpAvailable);
       let currentCartSpice = catalogContext.spiceLevel;
       for (let turn = 0; turn < MAX_TURNS; turn += 1) {
+        const llmStarted = performance.now();
         const completion: AgentCompletion = await this.provider.complete(providerMessages(), tools);
+        logAgentTiming('llm_call', llmStarted, { turn: turn + 1, provider: completion.provider, model: completion.model, toolCalls: completion.message.tool_calls?.length ?? 0 });
         llmUsage.calls += completion.usage?.apiCalls ?? 1;
         for (const field of ['inputTokens', 'outputTokens', 'totalTokens'] as const) {
           const value = completion.usage?.[field];
@@ -1648,6 +1766,18 @@ export class AgentService {
             function: { name: 'search_restaurants', arguments: '{}' },
           }];
         }
+        if (calls.length === 0 && mcpAvailable && catalogContext.restaurantIds.length > 0
+          && isRestaurantScopedFollowUp(requestMessage)) {
+          const index = selectedRestaurantIndex(requestMessage, catalogContext) ?? 0;
+          calls = [{
+            id: `forced-scoped-menu-${turn}`,
+            type: 'function',
+            function: {
+              name: 'get_menu',
+              arguments: JSON.stringify({ restaurant_id: catalogContext.restaurantIds[index] }),
+            },
+          }];
+        }
         if (isRestaurantDiscoveryRequest(requestMessage)) {
           // A model may choose get_menu for a restaurant request because the
           // search response contains joined dishes. Normalize that choice to
@@ -1657,6 +1787,29 @@ export class AgentService {
             ? { ...call, function: { ...call.function, name: 'search_restaurants', arguments: '{}' } }
             : call);
         }
+        if (catalogContext.restaurantIds.length > 0 && isRestaurantScopedFollowUp(requestMessage)) {
+          const index = selectedRestaurantIndex(requestMessage, catalogContext) ?? 0;
+          calls = calls.map((call) => call.function.name === 'search_restaurants'
+            ? {
+              ...call,
+              function: {
+                ...call.function,
+                name: 'get_menu',
+                arguments: JSON.stringify({ restaurant_id: catalogContext.restaurantIds[index] }),
+              },
+            }
+            : call);
+        }
+        // Some providers emit the same function call more than once in a
+        // single completion. Execute one identical call only; this avoids
+        // duplicate reads and, importantly, duplicate cart mutations.
+        const seenCalls = new Set<string>();
+        calls = calls.filter((call) => {
+          const key = `${call.function.name}:${call.function.arguments}`;
+          if (seenCalls.has(key)) return false;
+          seenCalls.add(key);
+          return true;
+        });
         if (calls.length === 0) {
           finalText = completion.message.content ?? 'I could not produce a response.';
           break;
@@ -1671,6 +1824,10 @@ export class AgentService {
             const parsed = JSON.parse(call.function.arguments) as unknown;
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('tool arguments must be an object');
             const parsedArgs = parsed as Record<string, unknown>;
+            const referencedRestaurant = selectedRestaurantIndex(requestMessage, catalogContext);
+            if (call.function.name === 'get_menu' && referencedRestaurant !== undefined) {
+              parsedArgs.restaurant_id = catalogContext.restaurantIds[referencedRestaurant];
+            }
             if (isAlternativeDishRequest(requestMessage) && call.function.name === 'get_menu') {
               // The current cart is the source of truth for same-restaurant
               // follow-ups. Never allow the model to redirect this request to
@@ -1682,6 +1839,37 @@ export class AgentService {
               // request filters below. Querying only the previously mentioned
               // dish can make valid alternatives disappear.
               delete parsedArgs.query;
+            }
+            if (call.function.name === 'get_menu'
+              && isRestaurantScopedFollowUp(requestMessage)
+              && !explicitDishQueryFromMessage(requestMessage)) {
+              // A prior dish query is part of conversational context, but it
+              // must not turn “its menu” into a menu for only the old dish.
+              delete parsedArgs.query;
+            }
+            if (call.function.name === 'add_to_cart') {
+              // Follow-ups such as “make it two” update the current item
+              // rather than adding two more copies. Resolve an omitted dish ID
+              // only from the latest authenticated/cart/catalog context.
+              if (isQuantityUpdateRequest(requestMessage)) {
+                if (catalogContext.dishIds.size === 1) parsedArgs.dish_id = [...catalogContext.dishIds][0];
+                parsedArgs.quantity = 2;
+                parsedArgs.operation = 'set';
+              } else if (typeof parsedArgs.dish_id !== 'string' && catalogContext.dishIds.size === 1) {
+                parsedArgs.dish_id = [...catalogContext.dishIds][0];
+              }
+            }
+            if (call.function.name === 'place_order') {
+              // Providers may vary camelCase spelling, but placement must still
+              // use the single confirmation ID issued by preview_order. This
+              // normalizes naming only; it never supplies confirmation or
+              // bypasses the explicit-confirmation check below.
+              const confirmationId = parsedArgs.confirmation_id
+                ?? parsedArgs.confirmationId
+                ?? parsedArgs.confirmationID;
+              if (typeof confirmationId === 'string') parsedArgs.confirmation_id = confirmationId;
+              delete parsedArgs.confirmationId;
+              delete parsedArgs.confirmationID;
             }
             args = applyCatalogConstraints(call.function.name, parsedArgs, constraintMessage, effectiveUser, currentCartSpice);
           } catch { allowed = false; }
@@ -1736,7 +1924,9 @@ export class AgentService {
               conversation.pendingConfirmation = null;
               pendingForPlacement = null;
             }
+            const mcpCallStarted = performance.now();
             toolResult = await client!.callTool({ name: call.function.name, arguments: args }) as McpToolResult;
+            logAgentTiming('mcp_call', mcpCallStarted, { tool: call.function.name, ok: !toolResult.isError });
             structuredData = !toolResult.isError ? extractStructuredToolData(toolResult) : undefined;
             if (call.function.name === 'view_cart' && structuredData) {
               currentCartSpice = cartSpiceLevel(structuredData);
@@ -1745,16 +1935,46 @@ export class AgentService {
                 : undefined;
               if (cart && typeof cart === 'object') {
                 if (typeof cart.restaurantId === 'string') catalogContext.restaurantId = cart.restaurantId;
+                if (typeof cart.restaurantId === 'string') catalogContext.restaurantIds = [cart.restaurantId];
                 if (Array.isArray(cart.items)) {
                   for (const item of cart.items) {
                     if (!item || typeof item !== 'object') continue;
                     const dishId = (item as { dishId?: unknown }).dishId;
-                    if (typeof dishId === 'string') catalogContext.dishIds.add(dishId);
+                    if (typeof dishId === 'string') {
+                      catalogContext.dishIds.add(dishId);
+                      catalogContext.dishId = dishId;
+                    }
                   }
                 }
               }
             }
             if (call.function.name === 'search_restaurants' && structuredData) {
+              const searchData = structuredData as { restaurants?: unknown };
+              const restaurantIds = Array.isArray(searchData.restaurants)
+                ? searchData.restaurants.flatMap((item) => {
+                  if (!item || typeof item !== 'object') return [];
+                  const id = (item as { restaurant?: { id?: unknown } }).restaurant?.id;
+                  return typeof id === 'string' ? [id] : [];
+                })
+                : [];
+              const dishIds = new Set<string>();
+              if (Array.isArray(searchData.restaurants)) {
+                for (const item of searchData.restaurants) {
+                  if (!item || typeof item !== 'object') continue;
+                  const dishes = (item as { dishes?: unknown }).dishes;
+                  if (!Array.isArray(dishes)) continue;
+                  for (const dish of dishes) {
+                    const id = dish && typeof dish === 'object' ? (dish as { id?: unknown }).id : undefined;
+                    if (typeof id === 'string') dishIds.add(id);
+                  }
+                }
+              }
+              catalogContext = {
+                restaurantIds: [...new Set(restaurantIds)],
+                ...(restaurantIds.length === 1 ? { restaurantId: restaurantIds[0] } : {}),
+                dishIds,
+                ...(dishIds.size === 1 ? { dishId: [...dishIds][0] } : {}),
+              };
               const filtered = filterSearchForPresentation(structuredData);
               const search = { restaurants: filtered.results, incompatible_dishes: filtered.incompatibleDishes, diagnostics: filtered.diagnostics };
               const multi = multiDishConstraintsFromMessage(constraintMessage);
@@ -1766,6 +1986,14 @@ export class AgentService {
               presentationToolData = authoritativeSearch;
             }
             if (call.function.name === 'get_menu' && structuredData) {
+              const menuData = structuredData as { restaurant?: { id?: unknown }; dishes?: unknown };
+              if (typeof menuData.restaurant?.id === 'string') catalogContext.restaurantId = menuData.restaurant.id;
+              if (Array.isArray(menuData.dishes)) {
+                for (const dish of menuData.dishes) {
+                  const id = dish && typeof dish === 'object' ? (dish as { id?: unknown }).id : undefined;
+                  if (typeof id === 'string') catalogContext.dishIds.add(id);
+                }
+              }
               const filtered = filterMenuForPresentation(structuredData, effectiveUser, constraintMessage);
               if (isAlternativeDishRequest(requestMessage) && catalogContext.dishIds.size > 0) {
                 filtered.menu.dishes = (filtered.menu.dishes ?? []).filter((dish) => (
@@ -1806,6 +2034,8 @@ export class AgentService {
       else if (lastToolFailure) finalText = `I couldn't complete that request: ${lastToolFailure}`;
       if (!finalText) finalText = 'I could not complete that request. Please try again.';
       await client?.close();
+      conversation.catalogContext = catalogContext;
+      logAgentTiming('agent_request', requestStarted, { provider: providerUsed, toolCalls: activities.length, llmCalls: llmUsage.calls });
       return {
         conversationId: id,
         reply: finalText,
@@ -1823,6 +2053,15 @@ export class AgentService {
 
   async close(): Promise<void> {
     this.conversations.clear();
+  }
+
+  resetConversation(userId: string, conversationId: string): void {
+    const conversation = this.conversations.get(conversationId);
+    if (!conversation) return;
+    if (conversation.userId !== userId) {
+      throw new AppError(404, 'NotFound', 'Conversation not found');
+    }
+    this.conversations.delete(conversationId);
   }
 
 }

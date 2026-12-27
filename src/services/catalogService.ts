@@ -4,6 +4,11 @@ import type { AuthenticatedUser } from '../types/domain';
 import { calculateEta, type EtaResult } from './etaService';
 import { dietAllowsDish, normalizeAllergens, validateDishPolicy } from './policyService';
 import { AppError } from '../errors/AppError';
+import { performance } from 'node:perf_hooks';
+
+function logCatalogTiming(operation: string, started: number, resultCount: number): void {
+  console.info(JSON.stringify({ event: 'catalog_database', operation, durationMs: Math.round(performance.now() - started), resultCount }));
+}
 
 export interface SearchFilters {
   city?: string;
@@ -52,10 +57,16 @@ function normalizeDishSearch(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 
-function restaurantNameMatches(restaurantName: string, query: string): boolean {
+export function restaurantNameMatches(restaurantName: string, query: string): boolean {
   const name = normalizeDishSearch(restaurantName);
   const requested = normalizeDishSearch(query);
-  return Boolean(requested) && (name === requested || name.includes(requested) || requested.includes(name));
+  // A one-word query such as “dosa” is a dish search, even though a catalog
+  // restaurant may be named “Dosa Express”. Partial restaurant matching is
+  // reserved for multi-word names; exact matching still supports legitimate
+  // one-word restaurant names.
+  const requestedWordCount = requested.split(' ').filter(Boolean).length;
+  return Boolean(requested)
+    && (name === requested || (requestedWordCount >= 2 && (name.includes(requested) || requested.includes(name))));
 }
 
 export function dishNameMatches(dishName: string, query: string): boolean {
@@ -85,6 +96,7 @@ export function matchesEtaFilter(eta: EtaResult, maxEta: number | undefined): bo
 }
 
 export async function searchRestaurants(user: AuthenticatedUser, filters: SearchFilters) {
+  const started = performance.now();
   const factualLookup = filters.factual === true || Boolean(filters.exact_dish_id);
   const effectiveBudget = filters.budget ?? user.defaultBudget;
   const requestedDiet = filters.diet ?? user.diet;
@@ -120,7 +132,10 @@ export async function searchRestaurants(user: AuthenticatedUser, filters: Search
     ? restaurants.filter((restaurant) => namedRestaurantIds.includes(restaurant.id))
     : restaurants;
 
-  if (resolvedRestaurants.length === 0) return [];
+  if (resolvedRestaurants.length === 0) {
+    logCatalogTiming('searchRestaurants', started, 0);
+    return [];
+  }
   const restaurantIds = resolvedRestaurants.map((restaurant) => restaurant.id);
   const dishes = await Dish.find({ restaurant_id: { $in: restaurantIds } }).lean();
   const dishesByRestaurant = new Map<string, typeof dishes>();
@@ -177,7 +192,7 @@ export async function searchRestaurants(user: AuthenticatedUser, filters: Search
   }).filter((result) => result.eta.blockingIssue !== 'No dish matches the requested filters');
 
   const preferredCuisines = new Set((user.foodPreferences ?? []).map((cuisine) => cuisine.toLowerCase()));
-  return results
+  const finalResults = results
     // Discovery must still work before an address is saved. An ETA-dependent
     // filter cannot be evaluated in that case, so retain the verified catalog
     // match with an explicit unavailable ETA instead of returning no results.
@@ -186,6 +201,8 @@ export async function searchRestaurants(user: AuthenticatedUser, filters: Search
       || ((a.eta.etaMinutes ?? Number.MAX_SAFE_INTEGER) - (b.eta.etaMinutes ?? Number.MAX_SAFE_INTEGER))
       || Number(preferredCuisines.has(b.restaurant.cuisine.toLowerCase()))
       - Number(preferredCuisines.has(a.restaurant.cuisine.toLowerCase())));
+  logCatalogTiming('searchRestaurants', started, finalResults.length);
+  return finalResults;
 }
 
 export async function findIncompatibleDishMatches(
@@ -351,6 +368,7 @@ export async function diagnoseSearch(
 }
 
 export async function getRestaurantMenu(user: AuthenticatedUser, restaurantId: string, filters: MenuFilters) {
+  const started = performance.now();
   const restaurant = await Restaurant.findOne({ id: restaurantId }).lean();
   if (!restaurant) throw new AppError(404, 'NotFound', 'Restaurant not found');
   const requestedDiet = filters.diet ?? user.diet;
@@ -371,5 +389,6 @@ export async function getRestaurantMenu(user: AuthenticatedUser, restaurantId: s
     if (filters.query && !dish.name.toLowerCase().includes(filters.query.toLowerCase())) return false;
     return true;
   });
+  logCatalogTiming('getRestaurantMenu', started, filtered.length);
   return { restaurant, dishes: filtered };
 }

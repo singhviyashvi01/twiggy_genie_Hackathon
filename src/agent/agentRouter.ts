@@ -11,6 +11,8 @@ const chatSchema = z.object({
   conversationId: z.string().regex(/^conversation_[a-f0-9]{32}$/).optional(),
 }).strict();
 
+const conversationIdSchema = z.string().regex(/^conversation_[a-f0-9]{32}$/);
+
 export function createAgentRouter(provider: LlmProvider = createLlmProvider()): Router {
   const router = Router();
   const agent = new AgentService(provider);
@@ -26,6 +28,15 @@ export function createAgentRouter(provider: LlmProvider = createLlmProvider()): 
         ? `${baseUrl}/mcp`
         : `${req.secure ? 'https' : 'http'}://${host}/mcp`;
       res.json(await agent.chat(req.user!, mcpUrl, token, input.message, input.conversationId));
+    } catch (error) {
+      next(error);
+    }
+  });
+  router.delete('/conversations/:conversationId', async (req, res, next) => {
+    try {
+      const conversationId = conversationIdSchema.parse(req.params.conversationId);
+      agent.resetConversation(req.user!.id, conversationId);
+      res.status(204).send();
     } catch (error) {
       next(error);
     }

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentService, applyCatalogConstraints, classifyAgentIntent, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, isContextualCatalogFollowUp, isLessSpicyRequest, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, searchEntityForMessage } from '../src/agent/agentService';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isContextualCatalogFollowUp, isLessSpicyRequest, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
+import { restaurantNameMatches } from '../src/services/catalogService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
 describe('agent MCP availability boundary', () => {
@@ -435,6 +436,58 @@ describe('agent MCP availability boundary', () => {
     })).not.toHaveProperty('query');
   });
 
+  it('keeps named dish searches separate from cuisine searches and treats delivery as a search constraint', () => {
+    const user = {
+      id: 'entity-user', email: 'entity@example.com', city: 'Mumbai', diet: 'veg' as const,
+      allergens: [], defaultBudget: 500,
+    };
+    expect(searchEntityForMessage('Find Dabeli in Mumbai')).toBe('dish');
+    expect(classifyAgentIntent('Find Dabeli in Mumbai')).toBe('dish_search');
+    expect(applyCatalogConstraints('search_restaurants', {}, 'Find Dabeli in Mumbai', user)).toMatchObject({ query: 'Dabeli', city: 'Mumbai' });
+    expect(applyCatalogConstraints('search_restaurants', {}, 'Find Dosa under ₹300', user)).toMatchObject({ query: 'Dosa', max_price: 300 });
+    expect(applyCatalogConstraints('search_restaurants', { query: 'Chinese' }, 'Find Chinese restaurants within 30 minutes', user)).toMatchObject({ cuisine: 'Chinese', max_eta_minutes: 30 });
+    expect(hasMutationIntent('Find restaurants with delivery within 30 minutes')).toBe(false);
+    expect(hasMutationIntent('place my order')).toBe(true);
+    expect(restaurantNameMatches('Dosa Express 2', 'Dosa')).toBe(false);
+    expect(restaurantNameMatches('Dosa Express 2', 'Dosa Express')).toBe(true);
+  });
+
+  it('treats Jain as a compatible narrowing of a saved vegetarian preference', () => {
+    expect(dietPreferenceConflicts('veg', 'jain')).toBe(false);
+    expect(dietPreferenceConflicts('veg', 'nonveg')).toBe(true);
+    expect(applyCatalogConstraints('search_restaurants', {}, 'Find Jain food under ₹300', {
+      id: 'diet-user', email: 'diet@example.com', city: 'Mumbai', diet: 'veg', allergens: ['peanut'], defaultBudget: 500,
+    })).toMatchObject({ diet: 'jain', max_price: 300, exclude_allergens: ['peanut'] });
+  });
+
+  it('lets later explicit budget and ETA constraints override earlier temporary values', () => {
+    const merged = mergeCatalogRequest('Find vegetarian food under ₹300 within 30 minutes', 'under ₹800 within 45 minutes');
+    expect(explicitBudgetFromMessage(merged)).toBe(800);
+    expect(explicitEtaLimitFromMessage(merged)).toBe(45);
+    expect(isContextualCatalogFollowUp('under ₹800 within 45 minutes')).toBe(true);
+  });
+
+  it('recognizes natural restaurant references and leaves ambiguous references unresolved', () => {
+    expect(isRestaurantScopedFollowUp('show its menu')).toBe(true);
+    expect(isRestaurantScopedFollowUp('show it again')).toBe(true);
+    expect(isRestaurantScopedFollowUp('their cheapest dishes')).toBe(true);
+    expect(referencedRestaurantIndex('the first restaurant', 3)).toBe(0);
+    expect(referencedRestaurantIndex('the third restaurant', 3)).toBe(2);
+    expect(referencedRestaurantIndex('that one', 3)).toBeUndefined();
+    expect(referencedRestaurantIndex('that restaurant', 1)).toBe(0);
+    expect(referencedRestaurantIndex('that restaurant', 3)).toBeUndefined();
+  });
+
+  it('shows comparison criteria from structured restaurant results', () => {
+    const output = formatAuthoritativeSearch({ restaurants: [{
+      restaurant: { id: 'R001', name: 'Chaat Hub 1', city: 'Mumbai', cuisine: 'South Indian', rating: 4.7, is_open: true, price_band: 2 },
+      eta: { etaMinutes: 24 },
+      dishes: [{ id: 'D0009', name: 'Rava Upma', price: 228, veg_type: 'veg', allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
+    }] }, false, 'Compare restaurants in Mumbai');
+    expect(output).toContain('## Restaurant comparison');
+    expect(output).toContain('Price band 2 · Rating 4.7/5 · ETA 24 min · 1 compatible dish');
+  });
+
   it('explains an allergen conflict when cuisine matches but every dish is incompatible', () => {
     const output = formatAuthoritativeSearch({
       restaurants: [],
@@ -444,6 +497,21 @@ describe('agent MCP availability boundary', () => {
     });
     expect(output).toContain('soy');
     expect(output).toContain('Update the diet/allergen profile or ask for compatible alternatives');
+  });
+
+  it('keeps blocked-search explanations constraint-focused instead of listing unrelated candidates', () => {
+    const output = formatAuthoritativeSearch({
+      restaurants: [],
+      diagnostics: [
+        { code: 'SpiceRestriction', message: 'Lemon Rice (Regular) has spice level 2, below the requested minimum of 4' },
+        { code: 'ClosedRestaurant', message: 'Spice Junction 13 is closed' },
+        { code: 'BudgetRestriction', message: 'Lemon Rice (Special) costs ₹343, above the ₹300 budget' },
+      ],
+    }, false, 'Find spicy food under ₹300');
+    expect(output).toContain('₹300 budget');
+    expect(output).toContain('requested spice range');
+    expect(output).not.toContain('Lemon Rice');
+    expect(output).not.toContain('Spice Junction 13');
   });
   it('answers ordinary conversation when MCP is unavailable without inventing food facts', async () => {
     let toolCount = -1;
@@ -481,6 +549,31 @@ describe('agent MCP availability boundary', () => {
     }, 'http://127.0.0.1:1/mcp', 'not-used', 'Find dinner', first.conversationId);
     expect(seen[0]).toContain('"diet":"veg"');
     expect(seen[1]).toContain('"diet":"jain"');
+  });
+
+  it('clears server-side conversation context without affecting a fresh conversation', async () => {
+    const messageCounts: number[] = [];
+    const provider: LlmProvider = {
+      configured: true,
+      complete: async (messages) => {
+        messageCounts.push(messages.length);
+        return { provider: 'test', message: { role: 'assistant', content: 'Okay.' } };
+      },
+    };
+    const service = new AgentService(provider);
+    const user = { id: 'conversation-reset-user', email: 'reset@example.com', city: 'Mumbai', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
+    const first = await service.chat(user, 'http://127.0.0.1:1/mcp', 'not-used', 'Find something spicy');
+    await service.chat(user, 'http://127.0.0.1:1/mcp', 'not-used', 'Show its menu', first.conversationId);
+    expect(() => service.resetConversation('different-user', first.conversationId)).toThrow('Conversation not found');
+    const conversations = (service as unknown as { conversations: Map<string, unknown> }).conversations;
+    expect(conversations.has(first.conversationId)).toBe(true);
+    service.resetConversation(user.id, first.conversationId);
+    expect(conversations.has(first.conversationId)).toBe(false);
+    await service.chat(user, 'http://127.0.0.1:1/mcp', 'not-used', 'Start fresh', first.conversationId);
+
+    expect(messageCounts[0]).toBe(2);
+    expect(messageCounts[1]).toBe(2);
+    expect(messageCounts[2]).toBe(2);
   });
 
   it('answers profile questions from the current authenticated profile, including missing fields', () => {

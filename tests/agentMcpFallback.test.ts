@@ -189,6 +189,7 @@ describe('agent MCP availability boundary', () => {
   it('asks one clarification question for vague search intent instead of claiming no results', () => {
     const user = { id: 'vague-user', email: 'vague@example.com', city: 'Mumbai', diet: 'veg' as const, allergens: [], defaultBudget: 500 };
     expect(isVagueSearchIntent('Find me some food')).toBe(true);
+    expect(isVagueSearchIntent('Something nice')).toBe(true);
     expect(isVagueSearchIntent('Find me some food', user)).toBe(true);
     expect(isVagueSearchIntent('Find me some food', { city: '' }, 'Find food in Mumbai')).toBe(true);
     expect(formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'NoCatalogMatch', message: 'No database record matched' }] }, false, 'Find me some food', { ...user, city: '' }))
@@ -664,6 +665,7 @@ describe('agent MCP availability boundary', () => {
     expect(profileUpdateFromMessage('Stop excluding gluten from my food options.')).toMatchObject({
       allergenChange: { mode: 'remove', allergens: ['gluten'] },
     });
+    expect(profileUpdateFromMessage('Chinese food, I am allergic to soy')).toBeUndefined();
     expect(profileUpdateFromMessage('update my food preferences to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
     expect(profileUpdateFromMessage('update food preferences in my profile to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
     expect(profileUpdateFromMessage('change my name in profile to Twiggy User')?.payload).toEqual({ name: 'Twiggy User' });
@@ -677,6 +679,9 @@ describe('agent MCP availability boundary', () => {
   it('keeps exact dish searches at dish level and detects natural order confirmation', () => {
     expect(dishNameMatches('Chicken Biryani', 'Chicken biryani')).toBe(true);
     expect(explicitDishQueryFromMessage('Give me options for egg fried rice')).toBe('egg fried rice');
+    expect(explicitDishQueryFromMessage('Find chicken biryani for two')).toBe('chicken biryani');
+    expect(explicitDishQueryFromMessage('chicken biryani for two')).toBe('chicken biryani');
+    expect(explicitDishQueryFromMessage('Show dishes called paneer tikka for 3')).toBe('paneer tikka');
     expect(isExplicitConfirmation('Yes, place this order')).toBe(true);
     expect(isExplicitConfirmation('yes, search restaurants')).toBe(false);
   });

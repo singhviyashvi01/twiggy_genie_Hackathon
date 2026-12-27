@@ -184,6 +184,27 @@ describe('Stage 6 Twiggy Genie agent', () => {
     expect((await Cart.findOne({}))?.items[0].quantity).toBe(2);
   });
 
+  it('asks which item to update instead of searching when a quantity follow-up has no cart item', async () => {
+    const value = await token();
+    const response = await chat(value, 'make it two');
+    expect(response.status).toBe(200);
+    expect(response.body.activities).toEqual([{ tool: 'view_cart', ok: true }]);
+    expect(response.body.reply).toContain('cart is empty');
+    expect(response.body.activities.some((activity: { tool: string }) => activity.tool === 'search_restaurants')).toBe(false);
+    expect(await Cart.countDocuments()).toBe(0);
+  });
+
+  it('keeps a pending preview safe when the user gives an ambiguous acknowledgement', async () => {
+    const value = await token();
+    await request(app).post('/api/cart/items').set('Authorization', `Bearer ${value}`).send({ dishId: 'D0001', quantity: 1 });
+    const preview = await chat(value, 'Preview my order');
+    const response = await chat(value, 'Okay', preview.body.conversationId);
+    expect(response.status).toBe(200);
+    expect(response.body.activities).toEqual([]);
+    expect(response.body.reply).toContain('Yes, place this order');
+    expect(await Order.countDocuments()).toBe(0);
+  });
+
   it('returns database-backed multi-dish combinations with both price constraints preserved', async () => {
     const value = await token();
     const response = await chat(value, 'Find two dishes, each under ₹300, combined budget ₹500');

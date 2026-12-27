@@ -19,6 +19,11 @@ export function isExplicitConfirmation(message: string): boolean {
   return CONFIRMATION_YES.test(message);
 }
 
+function isPendingConfirmationAcknowledgement(message: string): boolean {
+  return /^\s*(?:ok(?:ay)?|sure|sounds good|alright|yes|yep|yeah|fine)\s*[.!?]*\s*$/i.test(message)
+    && !isExplicitConfirmation(message);
+}
+
 function logAgentTiming(event: string, started: number, fields: Record<string, unknown> = {}): void {
   console.info(JSON.stringify({ event, durationMs: Math.round(performance.now() - started), ...fields }));
 }
@@ -69,16 +74,18 @@ export function explicitEtaLimitFromMessage(message: string): number | undefined
 export function explicitDishQueryFromMessage(message: string): string | undefined {
   const quoted = message.match(/["']([^"']{2,100})["']/);
   if (quoted) return quoted[1].trim();
-  const described = message.match(/\b(?:dish(?:es)?|food\s+items?)\s+(?:such\s+as|like|called|named)\s+(.+?)(?=\s+(?:under|below|within|without|with|in)\b|[?.!]|$)/i);
+  const queryStop = '(?:under|below|within|without|with|in|for\\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\\d+))';
+  const described = message.match(new RegExp(`\\b(?:dish(?:es)?|food\\s+items?)\\s+(?:such\\s+as|like|called|named)\\s+(.+?)(?=\\s+${queryStop}\\b|[?.!]|$)`, 'i'));
   if (described) return described[1].trim();
-  const named = message.match(/\b(?:dish|item)\s+(?:called|named)\s+(.+?)(?=\s+(?:under|below|within|without|with|in)\b|$)/i);
+  const named = message.match(new RegExp(`\\b(?:dish|item)\\s+(?:called|named)\\s+(.+?)(?=\\s+${queryStop}\\b|$)`, 'i'));
   if (named) return named[1].trim();
-  const direct = message.trim().replace(/[?.!]+$/, '').replace(/\s+please$/i, '').trim();
+  const direct = message.trim().replace(/[?.!]+$/, '').replace(/\s+please$/i, '')
+    .replace(/\s+for\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)$/i, '').trim();
   if (/^[a-z][a-z0-9 &'()/-]{1,99}$/i.test(direct)
     && !/\b(?:find|show|get|search|looking|want|recommend|in|under|below|within|without|with|food|restaurant|restaurants|something|anything|options?|recommendations?|meals?|lunch|dinner|breakfast|snack|dishes?|menu|jain|vegan?|vegetarian|non[- ]?veg|eggetarian|spicy|mild|gluten[- ]?free|dairy[- ]?free)\b/i.test(direct)
     && !FOOD_PREFERENCES.some((preference) => preference.toLowerCase() === direct.toLowerCase())
     && !SUPPORTED_CITIES.some((city) => city.toLowerCase() === direct.toLowerCase())) return direct;
-  const leading = message.match(/^(?:find|show|get|search for|looking for|i want|recommend|give me)\s+(?:(?:a|an|the|some)\b)?\s*(.+?)(?=\s+(?:under|below|within|without|with|in)\b|$)/i);
+  const leading = message.match(new RegExp(`^(?:find|show|get|search for|looking for|i want|recommend|give me)\\s+(?:(?:a|an|the|some)\\b)?\\s*(.+?)(?=\\s+${queryStop}\\b|$)`, 'i'));
   const candidate = leading?.[1]
     ?.replace(/^dish\s+/i, '')
     .replace(/^(?:options?|recommendations?)\s+for\s+/i, '')
@@ -544,7 +551,14 @@ export function profileUpdateFromMessage(message: string): ProfileUpdate | undef
   const allergenContext = /\b(?:allerg(?:y|ies|en)s?|allergic|excluded|excluding|considered|food\s+options?)\b/i.test(message);
   const removeAllergen = allergenContext && /\b(?:remove|delete|take\s+off|don't\s+want|do\s+not\s+want|no\s+longer|stop\s+(?:excluding|avoiding|considering))\b/i.test(lower);
   const addAllergen = allergenContext && /\b(?:add|include|start\s+(?:excluding|avoiding|considering)|i(?:'m|\s+am)\s+allergic|i\s+have\s+an?\s+allerg(?:y|ies))\b/i.test(lower);
-  if ((removeAllergen || addAllergen) && allergenNames.length > 0) {
+  // A statement such as "I am allergic to soy" is a search safety constraint,
+  // not a request to mutate the saved profile. Additions require an explicit
+  // profile/update verb; removal remains a supported semantic update because
+  // phrases such as "stop excluding gluten" are unambiguously imperative.
+  const explicitAllergenUpdate = profileUpdatePrefix.test(message)
+    || removeAllergen
+    || /\b(?:add|include|start\s+(?:excluding|avoiding|considering))\b/i.test(lower);
+  if ((removeAllergen || (addAllergen && explicitAllergenUpdate)) && allergenNames.length > 0) {
     const mode = removeAllergen ? 'remove' : 'add';
     return {
       payload: {},
@@ -1096,7 +1110,8 @@ export function isVagueSearchIntent(
   return !hasConstraint && !hasSpecificDish
     && /\b(?:find|show|search|recommend|want|give)\b/.test(lower)
     && (/\b(?:food|restaurant|restaurants|something|anything|options?|dishes?)\b/.test(lower)
-      || /^\s*(?:i want|i'd like|give me)\s+(?:lunch|dinner|breakfast|snack|a meal)\b/.test(lower));
+      || /^\s*(?:i want|i'd like|give me)\s+(?:lunch|dinner|breakfast|snack|a meal)\b/.test(lower))
+    || (!hasConstraint && !hasSpecificDish && /\b(?:something|anything)\b/.test(lower));
 }
 
 function searchRankingForMessage(message: string): SearchRanking {
@@ -1793,6 +1808,14 @@ export class AgentService {
     }
     const pendingOrderConfirmation = conversation.pendingConfirmation;
     const explicitOrderConfirmation = CONFIRMATION_YES.test(message);
+    if (pendingOrderConfirmation
+      && isPendingConfirmationAcknowledgement(message)
+      && !CONFIRMATION_NO.test(message)) {
+      const clarification = 'Your order is still awaiting confirmation. Please reply “Yes, place this order” to place it, or “No” to keep it in your cart.';
+      conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: clarification });
+      logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0, pendingConfirmation: true });
+      return { conversationId: id, reply: clarification, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
+    }
     let requestMessage = message;
     // A confirmed diet/allergen/budget exception applies only to the request
     // that asked for it. It is never persisted as a conversation-wide profile
@@ -1981,6 +2004,8 @@ export class AgentService {
       let currentCartSpice = catalogContext.spiceLevel;
       const quantityUpdate = quantityUpdateFromMessage(requestMessage);
       let quantityCartResolved = false;
+      let quantityResolutionReply: string | undefined;
+      let stopAfterEmptyCatalogSearch = false;
       for (let turn = 0; turn < MAX_TURNS; turn += 1) {
         const forcePlacement = Boolean(pendingAtTurnStart && explicitOrderConfirmation && turn === 0);
         const forceCartResolution = Boolean(quantityUpdate && !quantityCartResolved && turn === 0);
@@ -2226,6 +2251,14 @@ export class AgentService {
                   if (catalogContext.dishIds.size === 1) catalogContext.cartDishId = [...catalogContext.dishIds][0];
                 }
                 quantityCartResolved = true;
+                if (forceCartResolution && quantityUpdate && !catalogContext.cartDishId) {
+                  quantityResolutionReply = cartItems.length === 0
+                    ? 'Your cart is empty, so I cannot update a quantity yet. Tell me which dish you want to add and how many.'
+                    : 'Which cart item should I update? Your cart contains more than one dish, so I will not guess.';
+                }
+              } else if (forceCartResolution && quantityUpdate) {
+                quantityCartResolved = true;
+                quantityResolutionReply = 'Your cart is empty, so I cannot update a quantity yet. Tell me which dish you want to add and how many.';
               }
             }
             if (call.function.name === 'add_to_cart' && structuredData) {
@@ -2288,6 +2321,12 @@ export class AgentService {
               };
               searchOmittedUnverifiable = filtered.omittedUnverifiable;
               presentationToolData = authoritativeSearch;
+              // An empty, diagnostically explained catalog result is final for
+              // this turn. Do not let an ordering-oriented model loop and issue
+              // the same read repeatedly when there is no verified candidate
+              // to add or preview.
+              stopAfterEmptyCatalogSearch = filtered.results.length === 0
+                && filtered.incompatibleDishes.length === 0;
             }
             if (call.function.name === 'get_menu' && structuredData) {
               const menuData = structuredData as { restaurant?: { id?: unknown }; dishes?: unknown };
@@ -2330,6 +2369,11 @@ export class AgentService {
           });
           conversation.messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: jsonToolContent(toolResult!) });
         }
+        if (quantityResolutionReply) {
+          finalText = quantityResolutionReply;
+          break;
+        }
+        if (stopAfterEmptyCatalogSearch) break;
         // Catalog-only requests are fully filtered and formatted from the
         // database result. Avoid a second LLM call that cannot add authority.
         if (calls.length === 1
@@ -2338,7 +2382,8 @@ export class AgentService {
         if (successfulMutation && !forceCartResolution
           && ['add_to_cart', 'preview_order', 'place_order', 'track_order', 'cancel_order'].includes(successfulMutation.tool)) break;
       }
-      if (failedMutation && lastToolFailure) finalText = `I couldn't complete that operation: ${lastToolFailure}`;
+      if (quantityResolutionReply) finalText = quantityResolutionReply;
+      else if (failedMutation && lastToolFailure) finalText = `I couldn't complete that operation: ${lastToolFailure}`;
       else if (successfulMutation) finalText = formatMutationResult(successfulMutation.tool, successfulMutation.data) ?? finalText;
       else if (authoritativeMenu !== undefined) finalText = formatAuthoritativeMenu(authoritativeMenu, menuOmittedUnverifiable, constraintMessage, effectiveUser);
       else if (authoritativeSearch !== undefined) finalText = formatAuthoritativeSearch(authoritativeSearch, searchOmittedUnverifiable, constraintMessage, effectiveUser);

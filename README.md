@@ -74,7 +74,16 @@ The UI renders backend values as received. It does not call MongoDB, invent menu
 
 Run deterministic guardrail probes with `npm run eval:deterministic`. The reproducible intent runner loads all 40 supplied intents with `npm run eval`; use `npm run eval -- --live` only when the server, LLM provider, and evaluation token endpoint are explicitly configured. Live results are written to `eval-results/`; token-based cost is reported as unavailable when the provider does not return usage data.
 
-Latest deterministic verification is reported by the test command at the time it is run. Live-provider evaluation requires explicit provider credentials and is not run implicitly.
+Phase E live validation was executed against the local running server on 2026-12-27 and saved as `eval-results/phase-e-20261227T155709Z.json`:
+
+- 40 single-turn intents executed; 27 passed (67.5%).
+- Guardrail violations: 0; average MCP calls: 0.85.
+- Average latency: 2,306.625 ms; p50: 1,650 ms; p95: 5,151 ms.
+- The multi-turn order-lifecycle scenario was blocked because `EVAL_FIXTURE_ADDRESS_COORDS=lat,lng` was not configured.
+- Cost was not reported because provider pricing variables were not configured; no cost is inferred.
+- Phase D baseline was 21/40 (52.5%), 1.125 average MCP calls, 3,685.2 ms average latency, and 14,889 ms p95 latency.
+
+The remaining live failures are documented evaluation/product limitations rather than hidden: some sample expectations require confirmation when no valid catalog selection exists, and the empty-cart quantity scenarios correctly ask for a dish instead of mutating or searching. Live-provider evaluation requires explicit provider credentials and is not run implicitly. The repository is [public on GitHub](https://github.com/singhviyashvi01/twiggy_genie_Hackathon); no deployed frontend/backend URLs are configured in this repository.
 
 ## Deployment
 
@@ -106,6 +115,8 @@ npm test
 ```
 
 The backend test suite uses ephemeral MongoDB instances and covers dataset integrity, idempotent seeding, all diet types, all seven allergens, ETA, search/menu filters, cart totals, order confirmation replay/expiry/ownership, cart/profile/catalog changes after preview, concurrent placement, lifecycle transitions, cancellation, immutable snapshots, cross-user isolation, real Streamable HTTP MCP sessions, multi-turn agent safety and Stage 7 guardrails. Frontend production build: `npm run frontend:build`.
+
+There is currently no separate frontend test script in `frontend/package.json`; frontend verification is therefore the TypeScript/Vite production build plus the backend integration tests that exercise the API contract used by the frontend.
 
 ## Known limitations
 

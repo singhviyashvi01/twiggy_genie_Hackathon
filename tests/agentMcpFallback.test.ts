@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isContextualCatalogFollowUp, isLessSpicyRequest, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isCatalogDiscoveryRequest, isContextualCatalogFollowUp, isLessSpicyRequest, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
 import { restaurantNameMatches } from '../src/services/catalogService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
@@ -443,6 +443,13 @@ describe('agent MCP availability boundary', () => {
     };
     expect(searchEntityForMessage('Find Dabeli in Mumbai')).toBe('dish');
     expect(classifyAgentIntent('Find Dabeli in Mumbai')).toBe('dish_search');
+    expect(explicitDishQueryFromMessage('Dosa')).toBe('Dosa');
+    expect(isCatalogDiscoveryRequest('Dosa')).toBe(true);
+    expect(applyCatalogConstraints('search_restaurants', { cuisine: 'Dosa' }, 'Dosa', user))
+      .toMatchObject({ query: 'Dosa', diet: 'veg', max_price: 500, city: 'Mumbai' });
+    expect(applyCatalogConstraints('search_restaurants', { cuisine: 'Dosa' }, 'Dosa', user)).not.toHaveProperty('cuisine');
+    expect(applyCatalogConstraints('search_restaurants', {}, 'Find dishes such as Dosa under ₹300', user))
+      .toMatchObject({ query: 'Dosa', max_price: 300 });
     expect(applyCatalogConstraints('search_restaurants', {}, 'Find Dabeli in Mumbai', user)).toMatchObject({ query: 'Dabeli', city: 'Mumbai' });
     expect(applyCatalogConstraints('search_restaurants', {}, 'Find Dosa under ₹300', user)).toMatchObject({ query: 'Dosa', max_price: 300 });
     expect(applyCatalogConstraints('search_restaurants', { query: 'Chinese' }, 'Find Chinese restaurants within 30 minutes', user)).toMatchObject({ cuisine: 'Chinese', max_eta_minutes: 30 });

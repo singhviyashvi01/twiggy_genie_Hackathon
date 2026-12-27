@@ -64,8 +64,15 @@ export function explicitEtaLimitFromMessage(message: string): number | undefined
 export function explicitDishQueryFromMessage(message: string): string | undefined {
   const quoted = message.match(/["']([^"']{2,100})["']/);
   if (quoted) return quoted[1].trim();
+  const described = message.match(/\b(?:dish(?:es)?|food\s+items?)\s+(?:such\s+as|like|called|named)\s+(.+?)(?=\s+(?:under|below|within|without|with|in)\b|[?.!]|$)/i);
+  if (described) return described[1].trim();
   const named = message.match(/\b(?:dish|item)\s+(?:called|named)\s+(.+?)(?=\s+(?:under|below|within|without|with|in)\b|$)/i);
   if (named) return named[1].trim();
+  const direct = message.trim().replace(/[?.!]+$/, '').replace(/\s+please$/i, '').trim();
+  if (/^[a-z][a-z0-9 &'()/-]{1,99}$/i.test(direct)
+    && !/\b(?:find|show|get|search|looking|want|recommend|in|under|below|within|without|with|food|restaurant|restaurants|something|anything|options?|recommendations?|meals?|lunch|dinner|breakfast|snack|dishes?|menu|jain|vegan?|vegetarian|non[- ]?veg|eggetarian|spicy|mild|gluten[- ]?free|dairy[- ]?free)\b/i.test(direct)
+    && !FOOD_PREFERENCES.some((preference) => preference.toLowerCase() === direct.toLowerCase())
+    && !SUPPORTED_CITIES.some((city) => city.toLowerCase() === direct.toLowerCase())) return direct;
   const leading = message.match(/^(?:find|show|get|search for|looking for|i want|recommend)\s+(?:me\s+)?(?:(?:a|an|the|some)\b)?\s*(.+?)(?=\s+(?:under|below|within|without|with|in)\b|$)/i);
   const candidate = leading?.[1]?.replace(/^dish\s+/i, '').trim();
   if (!candidate || /\b(?:food|restaurant|restaurants|something|anything|options?|recommendations?|meals?|lunch|dinner|breakfast|snack|dishes?|menu)\b/i.test(candidate)) return undefined;
@@ -333,9 +340,17 @@ export function applyCatalogConstraints(
     const city = explicitCityFromMessage(message) ?? user.city?.trim();
     if (city) constrained.city = city;
   }
+  const dishQuery = explicitDishQueryFromMessage(message);
   if (toolName === 'search_restaurants') {
     const cuisine = explicitCuisineFromMessage(message);
     if (cuisine) constrained.cuisine = cuisine;
+  }
+  if (toolName === 'search_restaurants' && intent === 'dish_search') {
+    // Dish requests must be resolved against dish names. A provider may put a
+    // dish term in `cuisine`; discard that guessed field unless the user
+    // explicitly named a real cuisine in the message.
+    if (explicitCuisineFromMessage(message)) constrained.cuisine = explicitCuisineFromMessage(message);
+    else delete constrained.cuisine;
   }
   if (spice.min !== undefined) {
     constrained.min_spice = spice.min;
@@ -359,7 +374,6 @@ export function applyCatalogConstraints(
   if (toolName === 'search_restaurants') {
     const maxEta = explicitEtaLimitFromMessage(message);
     if (maxEta !== undefined) constrained.max_eta_minutes = maxEta;
-    const dishQuery = explicitDishQueryFromMessage(message);
     if (dishQuery) constrained.query = dishQuery;
     else if (isNonDishCatalogQuery(constrained.query, message) || explicitCuisineFromMessage(message)) delete constrained.query;
   }
@@ -618,9 +632,10 @@ export function hasMutationIntent(message: string): boolean {
   return /\b(?:add|cart|buy|order|checkout|place|cancel|track)\b/i.test(message);
 }
 
-function isCatalogDiscoveryRequest(message: string): boolean {
+export function isCatalogDiscoveryRequest(message: string): boolean {
   return !hasMutationIntent(message)
-    && /\b(?:find|show|search|recommend|looking\s+for|give\s+me|want)\b/i.test(message);
+    && (Boolean(explicitDishQueryFromMessage(message))
+      || /\b(?:find|show|search|recommend|looking\s+for|give\s+me|want)\b/i.test(message));
 }
 
 function isRestaurantDiscoveryRequest(message: string): boolean {

@@ -11,6 +11,7 @@ import { orderRouter } from './routes/orderRoutes';
 import { errorHandler, notFound } from './middleware/errors';
 import { createMcpRouter } from './mcp/mcpRouter';
 import { createAgentRouter } from './agent/agentRouter';
+import { groupOrderRouter } from './routes/groupOrderRoutes';
 import type { LlmProvider } from './agent/llmProvider';
 
 export function createApp(options: { agentProvider?: LlmProvider } = {}) {
@@ -30,6 +31,7 @@ export function createApp(options: { agentProvider?: LlmProvider } = {}) {
   app.use('/api/eval', evalRouter);
   app.use('/api', catalogRouter);
   app.use('/api/cart', cartRouter);
+  app.use('/api/group-orders', groupOrderRouter);
   app.use('/api/orders', orderRouter);
   app.use('/mcp', createMcpRouter());
   app.use('/api/agent', createAgentRouter(options.agentProvider));

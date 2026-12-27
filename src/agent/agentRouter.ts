@@ -5,6 +5,7 @@ import { AgentService } from './agentService';
 import { createLlmProvider, type LlmProvider } from './llmProvider';
 import { z } from 'zod';
 import { env } from '../config/env';
+import { MYSTERY_MODES } from '../services/rouletteService';
 
 const chatSchema = z.object({
   message: z.string().trim().min(1).max(4_000),
@@ -12,6 +13,10 @@ const chatSchema = z.object({
 }).strict();
 
 const conversationIdSchema = z.string().regex(/^conversation_[a-f0-9]{32}$/);
+const mysterySchema = z.object({
+  mode: z.enum(MYSTERY_MODES),
+  conversationId: conversationIdSchema.optional(),
+}).strict();
 
 export function createAgentRouter(provider: LlmProvider = createLlmProvider()): Router {
   const router = Router();
@@ -28,6 +33,14 @@ export function createAgentRouter(provider: LlmProvider = createLlmProvider()): 
         ? `${baseUrl}/mcp`
         : `${req.secure ? 'https' : 'http'}://${host}/mcp`;
       res.json(await agent.chat(req.user!, mcpUrl, token, input.message, input.conversationId));
+    } catch (error) {
+      next(error);
+    }
+  });
+  router.post('/mystery-restaurant', async (req, res, next) => {
+    try {
+      const input = mysterySchema.parse(req.body);
+      res.json(await agent.mysteryRestaurant(req.user!, input.mode, input.conversationId));
     } catch (error) {
       next(error);
     }

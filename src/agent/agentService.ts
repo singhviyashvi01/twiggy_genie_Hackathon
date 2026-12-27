@@ -8,6 +8,7 @@ import type { AgentCompletion, AgentMessage, AgentTool, AgentUsage, LlmProvider,
 import { confirmationMatches, type PendingConfirmation, requiresFreshConfirmation } from './guardrails';
 import { DATASET_ALLERGENS, dietAllowsDish, normalizeAllergens } from '../services/policyService';
 import { createPreferenceOverrideToken, type PreferenceOverride } from '../mcp/preferenceOverride';
+import { mysteryRestaurant, type MysteryMode } from '../services/rouletteService';
 
 const MAX_TURNS = 8;
 const MAX_CONTEXT_MESSAGES = 12;
@@ -163,6 +164,10 @@ export function mergeCatalogRequest(previous: string, current: string): string {
     : current;
 }
 
+export function mergeClarifiedCatalogRequest(previous: string, current: string): string {
+  return [previous.trim(), current.trim()].filter(Boolean).join('\n');
+}
+
 function cartSpiceLevel(value: unknown): number | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const cart = (value as { cart?: unknown }).cart;
@@ -226,6 +231,7 @@ function latestCatalogContext(messages: AgentMessage[]): ConversationCatalogCont
     }
     if (message.name === 'get_menu' && data.restaurant && typeof data.restaurant.id === 'string') {
       context.restaurantId = data.restaurant.id;
+      if (context.restaurantIds.length === 0) context.restaurantIds = [data.restaurant.id];
     }
     if (message.name === 'search_restaurants' && Array.isArray(data.restaurants)) {
       const ids: string[] = [];
@@ -272,20 +278,21 @@ export function referencedRestaurantIndex(message: string, count: number): numbe
     const index = ({ first: 0, '1st': 0, second: 1, '2nd': 1, third: 2, '3rd': 2 } as Record<string, number>)[ordinal[1]];
     return index < count ? index : undefined;
   }
-  if (/\b(?:that|this|the)\s+(?:restaurant|place)\b/.test(lower)) return count === 1 ? 0 : undefined;
+  if (/\b(?:that|this|the|previous|same)\s+(?:restaurant|place)(?:'s)?\b/.test(lower)) return count === 1 ? 0 : undefined;
   if (/\b(?:that|this)\s+one\b/.test(lower)) return count === 1 ? 0 : undefined;
   return undefined;
 }
 
-function isQuantityUpdateRequest(message: string): boolean {
-  return /\b(?:make|change|set)\s+(?:it|that|this|the quantity)\s+(?:to\s+)?(?:two|2)\b|\bquantity\s+(?:to|=)\s*(?:two|2)\b/i.test(message);
+export function isQuantityUpdateRequest(message: string): boolean {
+  return /\b(?:make|change|set)\s+(?:it|that|this|the quantity)\s+(?:to\s+)?(?:two|2)\b|\bquantity\s+(?:to|=)\s*(?:two|2)\b|\b(?:double|make it twice|give me twice as many)\b/i.test(message);
 }
 
 export function isRestaurantScopedFollowUp(message: string): boolean {
-  return /\b(?:first|second|third|that|this|same)\s+(?:restaurant|place|one)\b/i.test(message)
+  return /\b(?:first|second|third|previous|that|this|same)\s+(?:restaurant|place|one)\b/i.test(message)
+    || /\b(?:that|this|the)\s+(?:restaurant|place)(?:'s)?\b/i.test(message)
     || /\b(?:its|their)\s+(?:menu|dishes?|options?)\b/i.test(message)
     || /\b(?:that|this)\s+one\b|\bshow\s+(?:it|that)\s+again\b/i.test(message)
-    || /\bcheapest\s+(?:dishes?|items?|options?)\b/i.test(message);
+    || /\bcheapest(?:\s+\w+){0,2}\s+(?:dishes?|items?|options?)\b/i.test(message);
 }
 
 function latestCartSpiceLevel(messages: AgentMessage[]): number | undefined {
@@ -478,11 +485,31 @@ export function formatProfileFacts(user: AuthenticatedUser, fields: ProfileFactF
   return `Here is what is currently saved in your authenticated profile:\n${lines.map((line) => `- ${line}`).join('\n')}`;
 }
 
-type ProfileUpdate = { payload: Record<string, unknown>; description: string };
+type ProfileUpdate = {
+  payload: Record<string, unknown>;
+  description: string;
+  allergenChange?: { mode: 'add' | 'remove'; allergens: string[] };
+};
 
 const profileUpdatePrefix = /\b(?:change|update|set|save|edit)\s+(?:my\s+)?/i;
 
 export function profileUpdateFromMessage(message: string): ProfileUpdate | undefined {
+  const lower = message.toLowerCase();
+  const allergenNames = [...DATASET_ALLERGENS, 'peanuts', 'tree nuts']
+    .filter((name) => new RegExp(`\\b${name.replace('_', '[ _-]') }\\b`, 'i').test(message))
+    .map((name) => normalizeAllergens([name])[0])
+    .filter((name): name is string => Boolean(name));
+  const allergenContext = /\b(?:allerg(?:y|ies|en)s?|allergic|excluded|excluding|considered|food\s+options?)\b/i.test(message);
+  const removeAllergen = allergenContext && /\b(?:remove|delete|take\s+off|don't\s+want|do\s+not\s+want|no\s+longer|stop\s+(?:excluding|avoiding|considering))\b/i.test(lower);
+  const addAllergen = allergenContext && /\b(?:add|include|start\s+(?:excluding|avoiding|considering)|i(?:'m|\s+am)\s+allergic|i\s+have\s+an?\s+allerg(?:y|ies))\b/i.test(lower);
+  if ((removeAllergen || addAllergen) && allergenNames.length > 0) {
+    const mode = removeAllergen ? 'remove' : 'add';
+    return {
+      payload: {},
+      allergenChange: { mode, allergens: [...new Set(allergenNames)] },
+      description: `${mode === 'remove' ? 'allergies removed' : 'allergies added'}: ${[...new Set(allergenNames)].join(', ')}`,
+    };
+  }
   if (!profileUpdatePrefix.test(message)) return undefined;
   if (!/\b(?:diet|city|budget|name|address|allerg(?:y|ies|en)s?|preferences?)\b/i.test(message)) return undefined;
   const diet = message.match(/\b(?:diet|food\s+diet)(?:\s+in\s+(?:my\s+)?profile)?(?:\s+from\s+(?:veg|vegetarian|jain|eggetarian|non[- ]?veg))?\s+(?:to|as)\s+(veg|vegetarian|jain|eggetarian|non[- ]?veg)\b/i);
@@ -557,6 +584,7 @@ interface Conversation {
   profileFingerprint: string;
   contextSummary: string;
   catalogContext: ConversationCatalogContext;
+  pendingClarification?: 'priority' | 'city';
 }
 
 function compactContextSummary(messages: AgentMessage[]): string {
@@ -1377,10 +1405,12 @@ function filterSearchForPresentation(value: unknown): FilteredSearch {
 }
 
 export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = false, message = '', user?: AuthenticatedUser): string {
-  const rawRestaurants = value && typeof value === 'object' && Array.isArray((value as { restaurants?: unknown }).restaurants)
-    ? (value as { restaurants: AuthoritativeSearchResult[] }).restaurants
+  const rawRestaurants = value && typeof value === 'object' && Array.isArray((value as AuthoritativeSearch).restaurants)
+    ? (value as AuthoritativeSearch).restaurants.map((result) => ({
+      id: String(result.restaurant?.id ?? ''),
+      dishes: Array.isArray(result.dishes) ? [...result.dishes] as AuthoritativeMenuDish[] : [],
+    }))
     : [];
-  const rawDishCounts = new Map(rawRestaurants.map((candidate) => [String(candidate.restaurant?.id), candidate.dishes?.length ?? 0]));
   const filtered = filterSearchForPresentation(value);
   const intent = classifyAgentIntent(message);
   if (intent === 'exact_dish_lookup' || intent === 'factual_food_question') return formatFactualSearch(value, message);
@@ -1450,6 +1480,15 @@ export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = 
   const ranking = searchRankingForMessage(message);
   const rankedResults = rankSearchResults(filtered.results, message);
   const criteria = rankingCriteriaForMessage(message);
+  const requestedDietForDisplay = requestedDietFromMessage(message, user ?? {
+    diet: 'veg', allergens: [], city: '', defaultBudget: 0,
+  } as unknown as AuthenticatedUser);
+  const hasDietConstraintForDisplay = Boolean(user?.diet)
+    || /\b(?:jain|vegan|veg|vegetarian|eggetarian|eggitarian|non[- ]?veg|non[- ]?vegetarian)\b/i.test(message);
+  const excludedAllergensForDisplay = new Set(normalizeAllergens([
+    ...(user?.allergens ?? []),
+    ...requestedAllergensFromMessage(message),
+  ]));
   const dishMatches = rankedResults.flatMap((result) => (result.dishes ?? []).map((dish) => ({ result, dish })))
     .sort((a, b) => compareDishMatchesByCriteria(a, b, criteria));
   const displayDishMatches = dishMatches.slice(0, 5);
@@ -1485,8 +1524,22 @@ export function formatAuthoritativeSearch(value: unknown, omittedUnverifiable = 
       const priceText = typeof restaurant!.price_band === 'number'
         ? `Price band ${restaurant!.price_band}`
         : 'Price band unavailable';
-      const compatibleDishCount = rawDishCounts.get(String(restaurant!.id)) ?? 0;
-      const compatibilityText = `${compatibleDishCount} compatible dish${compatibleDishCount === 1 ? '' : 'es'}`;
+      const sourceRestaurant = rawRestaurants.find((result) => result.id === String(restaurant!.id));
+      const structuredDishes = sourceRestaurant
+        ? sourceRestaurant.dishes
+        : rankedResults.find((result) => String(result.restaurant!.id) === String(restaurant!.id))?.dishes ?? [];
+      const compatibleDishCount = structuredDishes.filter((dish) => (
+        !normalizeAllergens((dish.allergens ?? []) as string[]).some((allergen) => excludedAllergensForDisplay.has(allergen))
+        // search_restaurants already applies the requested diet policy. Keep
+        // the presentation count defensive for Jain, whose dish-level flag is
+        // not represented by veg_type alone.
+        && (!hasDietConstraintForDisplay || requestedDietForDisplay !== 'jain'
+          || (dietAllowsDish('jain', dish.veg_type as 'veg' | 'egg' | 'nonveg') && dish.jain_friendly))
+        && (requestedDietForDisplay !== 'jain' || dish.jain_friendly)
+      )).length;
+      const compatibilityText = requestedDietForDisplay === 'jain'
+        ? `${compatibleDishCount} Jain-compatible dish${compatibleDishCount === 1 ? '' : 'es'} (dish-level; not an entirely Jain restaurant classification)`
+        : `${compatibleDishCount} compatible dish${compatibleDishCount === 1 ? '' : 'es'}`;
       return `- ${restaurant!.name} (ID: ${restaurant!.id}) — ${restaurant!.cuisine}, ${restaurant!.city}\n  ${priceText} · Rating ${restaurant!.rating}/5 · ${etaText} · ${compatibilityText}\n  Reason: matches the requested restaurant filters.`;
     });
   const allDishes = rankedResults.flatMap((result) => result.dishes ?? []);
@@ -1588,6 +1641,7 @@ export class AgentService {
         profileFingerprint: profileFingerprint(user),
         contextSummary: '',
         catalogContext: { restaurantIds: [], dishIds: new Set<string>() },
+        pendingClarification: undefined,
       };
       this.conversations.set(id, conversation);
     } else {
@@ -1616,7 +1670,17 @@ export class AgentService {
     }
     const profileUpdate = profileUpdateFromMessage(message);
     if (profileUpdate) {
-      const savedUser = await updateProfileThroughApi(mcpUrl, bearerToken, profileUpdate);
+      const persistedUpdate: ProfileUpdate = profileUpdate.allergenChange
+        ? {
+          ...profileUpdate,
+          payload: {
+            allergens: profileUpdate.allergenChange.mode === 'remove'
+              ? user.allergens.filter((allergen) => !profileUpdate.allergenChange!.allergens.includes(normalizeAllergens([allergen])[0]))
+              : [...new Set([...normalizeAllergens(user.allergens), ...profileUpdate.allergenChange.allergens])],
+          },
+        }
+        : profileUpdate;
+      const savedUser = await updateProfileThroughApi(mcpUrl, bearerToken, persistedUpdate);
       const reply = `Saved your ${profileUpdate.description}. I’ll use the updated profile from now on.`;
       conversation.profileFingerprint = profileFingerprint(savedUser);
       conversation.messages[0] = { role: 'system', content: systemPromptFor(savedUser) };
@@ -1672,7 +1736,28 @@ export class AgentService {
     const preferenceOverrideToken = turnPreferenceOverride
       ? createPreferenceOverrideToken(user.id, turnPreferenceOverride)
       : undefined;
+    if (conversation.pendingClarification === 'priority') {
+      if (/^\s*(?:city|location)\s*[.!?]*\s*$/i.test(requestMessage)) {
+        conversation.pendingClarification = 'city';
+        const clarification = `Which city should I search in? Choose one of ${SUPPORTED_CITIES.join(', ')}.`;
+        conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: clarification });
+        logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
+        return { conversationId: id, reply: clarification, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
+      }
+      conversation.pendingClarification = undefined;
+    } else if (conversation.pendingClarification === 'city') {
+      const selectedCity = explicitCityFromMessage(requestMessage);
+      if (!selectedCity) {
+        const clarification = `Which city should I search in? Choose one of ${SUPPORTED_CITIES.join(', ')}.`;
+        conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: clarification });
+        logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
+        return { conversationId: id, reply: clarification, activities: [], toolResults: [], provider: 'deterministic', llmUsage: { calls: 0 } };
+      }
+      requestMessage = mergeClarifiedCatalogRequest(conversation.catalogIntent, requestMessage);
+      conversation.pendingClarification = undefined;
+    }
     if (isVagueSearchIntent(requestMessage, effectiveUser, conversation.catalogIntent)) {
+      conversation.pendingClarification = 'priority';
       const clarification = 'What should I optimize for first—city, cuisine, diet/allergens, budget, or delivery time?';
       conversation.messages.push({ role: 'user', content: message }, { role: 'assistant', content: clarification });
       logAgentTiming('agent_request', requestStarted, { provider: 'deterministic', toolCalls: 0 });
@@ -1984,9 +2069,13 @@ export class AgentService {
                   }
                 }
               }
+              const previousSelectedRestaurant = catalogContext.restaurantId;
+              const selectedRestaurant = previousSelectedRestaurant && restaurantIds.includes(previousSelectedRestaurant)
+                ? previousSelectedRestaurant
+                : restaurantIds.length === 1 ? restaurantIds[0] : undefined;
               catalogContext = {
                 restaurantIds: [...new Set(restaurantIds)],
-                ...(restaurantIds.length === 1 ? { restaurantId: restaurantIds[0] } : {}),
+                ...(selectedRestaurant ? { restaurantId: selectedRestaurant } : {}),
                 dishIds,
                 ...(dishIds.size === 1 ? { dishId: [...dishIds][0] } : {}),
               };
@@ -2002,7 +2091,10 @@ export class AgentService {
             }
             if (call.function.name === 'get_menu' && structuredData) {
               const menuData = structuredData as { restaurant?: { id?: unknown }; dishes?: unknown };
-              if (typeof menuData.restaurant?.id === 'string') catalogContext.restaurantId = menuData.restaurant.id;
+              if (typeof menuData.restaurant?.id === 'string') {
+                catalogContext.restaurantId = menuData.restaurant.id;
+                if (catalogContext.restaurantIds.length === 0) catalogContext.restaurantIds = [menuData.restaurant.id];
+              }
               if (Array.isArray(menuData.dishes)) {
                 for (const dish of menuData.dishes) {
                   const id = dish && typeof dish === 'object' ? (dish as { id?: unknown }).id : undefined;
@@ -2064,6 +2156,52 @@ export class AgentService {
       await client?.close();
       throw error;
     }
+  }
+
+  async mysteryRestaurant(user: AuthenticatedUser, mode: MysteryMode, conversationId?: string): Promise<AgentReply & { mystery: unknown }> {
+    const id = conversationId ?? `conversation_${crypto.randomBytes(16).toString('hex')}`;
+    let conversation = this.conversations.get(id);
+    if (conversation && conversation.userId !== user.id) throw new AppError(404, 'NotFound', 'Conversation not found');
+    if (!conversation) {
+      conversation = {
+        userId: user.id,
+        messages: [{ role: 'system', content: systemPromptFor(user) }],
+        pendingConfirmation: null,
+        pendingPreferenceOverride: null,
+        preferenceOverride: null,
+        catalogIntent: '',
+        profileFingerprint: profileFingerprint(user),
+        contextSummary: '',
+        catalogContext: { restaurantIds: [], dishIds: new Set<string>() },
+      };
+      this.conversations.set(id, conversation);
+    }
+    const previousRestaurantId = conversation.catalogContext.restaurantId;
+    const result = await mysteryRestaurant(user, mode, Math.random, previousRestaurantId);
+    const restaurantId = result.restaurant.id;
+    const dishIds = new Set(result.dishes.flatMap((dish) => typeof dish.id === 'string' ? [dish.id] : []));
+    conversation.catalogContext = {
+      restaurantIds: [restaurantId],
+      restaurantId,
+      dishIds,
+      ...(dishIds.size === 1 ? { dishId: [...dishIds][0] } : {}),
+    };
+    conversation.catalogIntent = `Mystery restaurant ${restaurantId}`;
+    conversation.contextSummary = `Active mystery restaurant: ${restaurantId}. Follow-up menus and cart references must remain scoped to this restaurant.`;
+    conversation.messages.push({
+      role: 'assistant',
+      content: `Mystery restaurant selected: ${result.restaurant.name} (${restaurantId}).`,
+    });
+    return {
+      conversationId: id,
+      reply: `I've picked ${result.restaurant.name} for you!`,
+      activities: [{ tool: 'search_restaurants', ok: true }, { tool: 'get_menu', ok: true }],
+      toolResults: [
+        { tool: 'search_restaurants', ok: true, data: { restaurants: [{ restaurant: result.restaurant, eta: result.eta, dishes: result.dishes }] } },
+        { tool: 'get_menu', ok: true, data: result },
+      ],
+      mystery: result,
+    };
   }
 
   async close(): Promise<void> {

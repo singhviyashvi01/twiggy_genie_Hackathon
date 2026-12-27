@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isCatalogDiscoveryRequest, isContextualCatalogFollowUp, isLessSpicyRequest, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isCatalogDiscoveryRequest, isContextualCatalogFollowUp, isLessSpicyRequest, isQuantityUpdateRequest, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, mergeClarifiedCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
 import { restaurantNameMatches } from '../src/services/catalogService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
@@ -79,6 +79,20 @@ describe('agent MCP availability boundary', () => {
       dishes: [{ id: 'D0009', name: 'Rava Upma (Regular)', price: 228, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 }],
     }] });
     expect(output).toContain('- Rava Upma (Regular) — ₹228 (ID: D0009)');
+  });
+
+  it('describes Jain restaurant results by compatible dish count, not as entirely Jain restaurants', () => {
+    const output = formatAuthoritativeSearch({ restaurants: [{
+      restaurant: { id: 'R001', name: 'Verified Place', city: 'Mumbai', cuisine: 'South Indian', rating: 4.7, is_open: true, price_band: 2 },
+      eta: { etaMinutes: 24 },
+      dishes: [
+        { id: 'D1', name: 'Jain dish', price: 200, veg_type: 'veg', jain_friendly: true, allergens: [], spice_level: 2, prep_minutes: 10, rating: 4.2 },
+      ],
+    }] }, false, 'Find Jain restaurants', {
+      id: 'jain-display-user', email: 'jain-display@example.com', city: 'Mumbai', diet: 'jain', allergens: ['peanut'], defaultBudget: 500,
+    });
+    expect(output).toContain('1 Jain-compatible dish');
+    expect(output).toContain('dish-level; not an entirely Jain restaurant classification');
   });
 
   it('keeps restaurant discovery at the restaurant entity level even when MCP joins dishes', () => {
@@ -179,6 +193,11 @@ describe('agent MCP availability boundary', () => {
     expect(isVagueSearchIntent('Find me some food', { city: '' }, 'Find food in Mumbai')).toBe(true);
     expect(formatAuthoritativeSearch({ restaurants: [], diagnostics: [{ code: 'NoCatalogMatch', message: 'No database record matched' }] }, false, 'Find me some food', { ...user, city: '' }))
       .toBe('What should I optimize for first—city, cuisine, diet/allergens, budget, or delivery time?');
+    expect(mergeClarifiedCatalogRequest('Find food under ₹300 within 30 minutes', 'Mumbai'))
+      .toBe('Find food under ₹300 within 30 minutes\nMumbai');
+    expect(applyCatalogConstraints('search_restaurants', {}, mergeClarifiedCatalogRequest('Find food under ₹300 within 30 minutes', 'Mumbai'), {
+      ...user, city: 'Bengaluru',
+    })).toMatchObject({ city: 'Mumbai', max_price: 300, max_eta_minutes: 30 });
   });
 
   it('searches actionable nearby restaurants using the saved city and diet without optional clarification', () => {
@@ -476,13 +495,18 @@ describe('agent MCP availability boundary', () => {
 
   it('recognizes natural restaurant references and leaves ambiguous references unresolved', () => {
     expect(isRestaurantScopedFollowUp('show its menu')).toBe(true);
+    expect(isRestaurantScopedFollowUp("show that restaurant's menu again")).toBe(true);
+    expect(isRestaurantScopedFollowUp('what are its cheapest vegetarian dishes')).toBe(true);
     expect(isRestaurantScopedFollowUp('show it again')).toBe(true);
     expect(isRestaurantScopedFollowUp('their cheapest dishes')).toBe(true);
     expect(referencedRestaurantIndex('the first restaurant', 3)).toBe(0);
     expect(referencedRestaurantIndex('the third restaurant', 3)).toBe(2);
+    expect(referencedRestaurantIndex('the previous restaurant', 1)).toBe(0);
     expect(referencedRestaurantIndex('that one', 3)).toBeUndefined();
     expect(referencedRestaurantIndex('that restaurant', 1)).toBe(0);
     expect(referencedRestaurantIndex('that restaurant', 3)).toBeUndefined();
+    expect(isQuantityUpdateRequest('double it')).toBe(true);
+    expect(isQuantityUpdateRequest('make it two')).toBe(true);
   });
 
   it('shows comparison criteria from structured restaurant results', () => {
@@ -625,6 +649,15 @@ describe('agent MCP availability boundary', () => {
     expect(profileUpdateFromMessage('set my default budget from ₹500 to ₹800')?.payload).toEqual({ budget: 800 });
     expect(profileUpdateFromMessage('save my allergies to peanuts and dairy')?.payload).toEqual({ allergens: ['peanut', 'dairy'] });
     expect(profileUpdateFromMessage('save allergies in my profile to peanuts and tree nut')?.payload).toEqual({ allergens: ['peanut', 'tree_nut'] });
+    expect(profileUpdateFromMessage('Remove gluten from my allergies.')).toMatchObject({
+      allergenChange: { mode: 'remove', allergens: ['gluten'] },
+    });
+    expect(profileUpdateFromMessage("I don't want gluten considered anymore.")).toMatchObject({
+      allergenChange: { mode: 'remove', allergens: ['gluten'] },
+    });
+    expect(profileUpdateFromMessage('Stop excluding gluten from my food options.')).toMatchObject({
+      allergenChange: { mode: 'remove', allergens: ['gluten'] },
+    });
     expect(profileUpdateFromMessage('update my food preferences to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
     expect(profileUpdateFromMessage('update food preferences in my profile to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
     expect(profileUpdateFromMessage('change my name in profile to Twiggy User')?.payload).toEqual({ name: 'Twiggy User' });
@@ -652,6 +685,25 @@ describe('agent MCP availability boundary', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(reply.user?.defaultBudget).toBe(300);
     expect(reply.reply).toContain('₹300');
+  });
+
+  it('applies semantic allergy removals through PATCH without dropping other saved allergies', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toEqual({ allergens: ['peanut'] });
+      return new Response(JSON.stringify({ user: {
+        id: 'allergy-update-user', email: 'allergy-update@example.com', city: 'Mumbai', diet: 'veg',
+        allergens: ['peanut'], defaultBudget: 500,
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new AgentService({ configured: false, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const reply = await service.chat({
+      id: 'allergy-update-user', email: 'allergy-update@example.com', city: 'Mumbai', diet: 'veg',
+      allergens: ['peanut', 'gluten'], defaultBudget: 500,
+    }, 'http://twiggy.test/mcp', 'session-token', "I don't want gluten considered anymore.");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(reply.user?.allergens).toEqual(['peanut']);
+    expect(reply.reply).toContain('gluten');
   });
 
   it('sends every supported chat profile update to the authenticated PATCH endpoint', async () => {

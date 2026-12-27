@@ -14,6 +14,17 @@ export interface Cart { id: string; restaurantId: string; restaurant: Restaurant
 export interface Preview { confirmationId: string; expiresAt: string; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number }>; total: number; subtotal: number; deliveryFee: number; etaMinutes: number; deliveryAddress: { city: string } }
 export interface Order { orderId: string; status: string; total: number; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number }>; restaurantSnapshot: Restaurant; statusHistory: Array<{ status: string; at: string }>; etaMinutes: number; }
 export interface ToolResult { tool: string; ok: boolean; data?: any }
+export type MysteryMode = 'random' | 'taste' | 'budget';
+export interface MysteryResult {
+  mode: MysteryMode;
+  restaurant: Restaurant;
+  eta: { etaMinutes: number | null; distanceKm?: number | null; travelMinutes?: number | null; blockingIssue?: string | null };
+  dishes: Dish[];
+}
+export interface GroupMember { userId: string; name: string; diet: Diet; allergens: string[]; city: string; defaultBudget: number; }
+export interface GroupOrderItem { itemId: string; dishId: string; name: string; quantity: number; unitPrice: number; lineTotal: number; addedByUserId: string; addedByName: string; }
+export interface GroupOrder { id: string; restaurantId: string | null; restaurant: Restaurant | null; members: GroupMember[]; items: GroupOrderItem[]; total: number; status: string; }
+export interface GroupPreview extends Preview { restaurant: Restaurant; members: GroupMember[]; }
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:3000').replace(/\/$/, '');
 
@@ -57,5 +68,15 @@ export const api = {
   cancel: (id: string) => request<{ order: Order }>(`/api/orders/${id}/cancel`, { method: 'POST', body: '{}' }),
   simulate: (id: string) => request<{ order: Order }>(`/api/orders/${id}/simulate`, { method: 'POST', body: '{}' }),
   chat: (message: string, conversationId?: string, signal?: AbortSignal) => request<{ conversationId: string; reply: string; activities: Array<{ tool: string; ok: boolean }>; toolResults: ToolResult[]; user?: User }>('/api/agent/chat', { method: 'POST', body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}) }), signal }),
+  mysteryRestaurant: (mode: MysteryMode, conversationId?: string) => request<{ conversationId: string; reply: string; mystery: MysteryResult }>('/api/agent/mystery-restaurant', { method: 'POST', body: JSON.stringify({ mode, ...(conversationId ? { conversationId } : {}) }) }),
   resetConversation: (conversationId: string) => request<void>(`/api/agent/conversations/${conversationId}`, { method: 'DELETE' }),
+  createGroupOrder: () => request<{ groupId: string; shareToken: string; group: GroupOrder }>('/api/group-orders', { method: 'POST', body: '{}' }),
+  joinGroupOrder: (shareToken: string) => request<{ group: GroupOrder }>(`/api/group-orders/${encodeURIComponent(shareToken)}/join`, { method: 'POST', body: '{}' }),
+  groupOrder: (shareToken: string) => request<{ group: GroupOrder }>(`/api/group-orders/${encodeURIComponent(shareToken)}`),
+  groupCompatibleRestaurants: (shareToken: string) => request<{ restaurants: Array<{ restaurant: Restaurant; compatibleDishCount: number }> }>(`/api/group-orders/${encodeURIComponent(shareToken)}/compatible-restaurants`),
+  previewGroup: (shareToken: string) => request<GroupPreview>(`/api/group-orders/${encodeURIComponent(shareToken)}/preview`, { method: 'POST', body: '{}' }),
+  placeGroup: (shareToken: string, confirmationId: string) => request<{ order: Order }>(`/api/group-orders/${encodeURIComponent(shareToken)}/place`, { method: 'POST', body: JSON.stringify({ confirmationId }) }),
+  addGroupItem: (shareToken: string, dishId: string, quantity: number) => request<{ group: GroupOrder }>(`/api/group-orders/${encodeURIComponent(shareToken)}/items`, { method: 'POST', body: JSON.stringify({ dishId, quantity }) }),
+  updateGroupItem: (shareToken: string, itemId: string, quantity: number) => request<{ group: GroupOrder }>(`/api/group-orders/${encodeURIComponent(shareToken)}/items/${encodeURIComponent(itemId)}`, { method: 'PATCH', body: JSON.stringify({ quantity }) }),
+  removeGroupItem: (shareToken: string, itemId: string) => request<{ group: GroupOrder }>(`/api/group-orders/${encodeURIComponent(shareToken)}/items/${encodeURIComponent(itemId)}`, { method: 'DELETE' }),
 };

@@ -26,12 +26,20 @@ export function createAgentRouter(provider: LlmProvider = createLlmProvider()): 
     try {
       const input = chatSchema.parse(req.body);
       const token = req.header('authorization')!.replace(/^Bearer\s+/i, '');
-      const baseUrl = env.PUBLIC_BASE_URL?.replace(/\/+$/, '');
       const host = req.get('host');
-      if (!baseUrl && !host) throw new AppError(500, 'AgentConfigurationError', 'Agent MCP endpoint is unavailable');
-      const mcpUrl = baseUrl
-        ? `${baseUrl}/mcp`
-        : `${req.secure ? 'https' : 'http'}://${host}/mcp`;
+      if (!host && !env.PUBLIC_BASE_URL) throw new AppError(500, 'AgentConfigurationError', 'Agent MCP endpoint is unavailable');
+      const requestBaseUrl = host ? `${req.secure ? 'https' : 'http'}://${host}` : undefined;
+      const configuredBaseUrl = env.PUBLIC_BASE_URL?.replace(/\/+$/, '');
+      // A local/test server commonly listens on an ephemeral port while the
+      // developer's .env keeps PUBLIC_BASE_URL at localhost:3000. Calling the
+      // configured port in that case silently routes MCP/profile updates to a
+      // different process. Production still uses PUBLIC_BASE_URL; loopback
+      // requests use the actual authenticated request host.
+      const requestHost = host?.split(':')[0]?.replace(/^\[|\]$/g, '').toLowerCase();
+      const configuredHost = configuredBaseUrl ? new URL(configuredBaseUrl).hostname.toLowerCase() : undefined;
+      const useRequestBase = Boolean(requestBaseUrl && requestHost && ['localhost', '127.0.0.1', '::1'].includes(requestHost)
+        && configuredHost && ['localhost', '127.0.0.1', '::1'].includes(configuredHost));
+      const mcpUrl = `${(useRequestBase ? requestBaseUrl : configuredBaseUrl ?? requestBaseUrl)!}/mcp`;
       res.json(await agent.chat(req.user!, mcpUrl, token, input.message, input.conversationId));
     } catch (error) {
       next(error);

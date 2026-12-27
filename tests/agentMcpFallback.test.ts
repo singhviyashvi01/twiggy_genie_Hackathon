@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isCatalogDiscoveryRequest, isContextualCatalogFollowUp, isLessSpicyRequest, isQuantityUpdateRequest, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, mergeClarifiedCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
-import { restaurantNameMatches } from '../src/services/catalogService';
+import { AgentService, applyCatalogConstraints, classifyAgentIntent, dietPreferenceConflicts, explicitBudgetFromMessage, explicitDishIdFromMessage, explicitDishQueryFromMessage, explicitEtaLimitFromMessage, extractStructuredToolData, filterMenuForPresentation, formatAuthoritativeMenu, formatAuthoritativeSearch, formatProfileFacts, hasMutationIntent, isCatalogDiscoveryRequest, isContextualCatalogFollowUp, isExplicitConfirmation, isLessSpicyRequest, isQuantityUpdateRequest, quantityUpdateFromMessage, isRestaurantScopedFollowUp, isVagueSearchIntent, mergeCatalogRequest, mergeClarifiedCatalogRequest, multiDishConstraintsFromMessage, profileFactFieldsFromMessage, profileUpdateFromMessage, providerConversationStart, rankSearchResults, referencedRestaurantIndex, searchEntityForMessage } from '../src/agent/agentService';
+import { dishNameMatches, restaurantNameMatches } from '../src/services/catalogService';
 import type { LlmProvider } from '../src/agent/llmProvider';
 
 describe('agent MCP availability boundary', () => {
@@ -507,6 +507,12 @@ describe('agent MCP availability boundary', () => {
     expect(referencedRestaurantIndex('that restaurant', 3)).toBeUndefined();
     expect(isQuantityUpdateRequest('double it')).toBe(true);
     expect(isQuantityUpdateRequest('make it two')).toBe(true);
+    expect(quantityUpdateFromMessage('increase the quantity to two')).toEqual({ operation: 'set', quantity: 2 });
+    expect(quantityUpdateFromMessage('add one more')).toEqual({ operation: 'add', quantity: 1 });
+    expect(isExplicitConfirmation('yes, place the order')).toBe(true);
+    expect(isExplicitConfirmation('go ahead and place it')).toBe(true);
+    expect(isExplicitConfirmation('yes')).toBe(true);
+    expect(isExplicitConfirmation('yes, search restaurants')).toBe(false);
   });
 
   it('shows comparison criteria from structured restaurant results', () => {
@@ -625,7 +631,7 @@ describe('agent MCP availability boundary', () => {
   });
 
   it('answers profile questions without an LLM provider and uses the latest request user', async () => {
-    const service = new AgentService({ configured: false, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const service = new AgentService({ configured: true, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
     const reply = await service.chat({
       id: 'profile-live-user', email: 'live@example.com', city: 'Bengaluru', diet: 'veg', allergens: [], defaultBudget: 300,
     }, 'http://127.0.0.1:1/mcp', 'not-used', 'What is my city and budget?');
@@ -661,10 +667,41 @@ describe('agent MCP availability boundary', () => {
     expect(profileUpdateFromMessage('update my food preferences to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
     expect(profileUpdateFromMessage('update food preferences in my profile to South Indian and Desserts')?.payload).toEqual({ foodPreferences: ['Desserts', 'South Indian'] });
     expect(profileUpdateFromMessage('change my name in profile to Twiggy User')?.payload).toEqual({ name: 'Twiggy User' });
+    expect(profileUpdateFromMessage('change my name from Rajesh to Yashvi')?.payload).toEqual({ name: 'Yashvi' });
     expect(profileUpdateFromMessage('change my address to Ghatkopar East, Mumbai lat 19.08 lng 72.91')?.payload).toEqual({
       address: { label: 'Home', line1: 'Ghatkopar East', city: 'Mumbai', lat: 19.08, lng: 72.91 },
     });
     expect(profileUpdateFromMessage('Find food within my budget')).toBeUndefined();
+  });
+
+  it('keeps exact dish searches at dish level and detects natural order confirmation', () => {
+    expect(dishNameMatches('Chicken Biryani', 'Chicken biryani')).toBe(true);
+    expect(explicitDishQueryFromMessage('Give me options for egg fried rice')).toBe('egg fried rice');
+    expect(isExplicitConfirmation('Yes, place this order')).toBe(true);
+    expect(isExplicitConfirmation('yes, search restaurants')).toBe(false);
+  });
+
+  it('asks for a numeric budget after a dish-intent follow-up instead of searching empty budget', async () => {
+    const service = new AgentService({ configured: true, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const user = {
+      id: 'budget-clarification-user', email: 'budget-clarification@example.com', city: 'Mumbai' as const,
+      diet: 'eggetarian' as const, allergens: [], defaultBudget: 500,
+    };
+    const first = await service.chat(user, 'http://127.0.0.1:1/mcp', 'not-used', 'Give me options for egg fried rice');
+    expect(first.reply).toBe('unreachable');
+    const second = await service.chat(user, 'http://127.0.0.1:1/mcp', 'not-used', 'budget', first.conversationId);
+    expect(second.provider).toBe('deterministic');
+    expect(second.reply).toBe('What maximum budget should I use, in rupees?');
+  });
+
+  it('asks before replacing a saved vegetarian policy for an explicit chicken dish', async () => {
+    const service = new AgentService({ configured: false, complete: async () => ({ message: { role: 'assistant', content: 'unreachable' } }) });
+    const reply = await service.chat({
+      id: 'chicken-conflict-user', email: 'chicken-conflict@example.com', city: 'Mumbai', diet: 'veg', allergens: [], defaultBudget: 500,
+    }, 'http://127.0.0.1:1/mcp', 'not-used', 'Find chicken biryani');
+    expect(reply.reply).toContain('saved diet is veg');
+    expect(reply.reply).toContain('Reply yes to override');
+    expect(reply.activities).toHaveLength(0);
   });
 
   it('persists a chat budget update through the authenticated profile API and returns its saved value', async () => {

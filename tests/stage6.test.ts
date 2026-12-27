@@ -168,6 +168,22 @@ describe('Stage 6 Twiggy Genie agent', () => {
     expect(await Order.countDocuments()).toBe(0);
   });
 
+  it('resolves quantity follow-ups from the authenticated cart and returns the structured mutation result', async () => {
+    const value = await token();
+    const added = await chat(value, 'Add one dish to my cart');
+    const updated = await chat(value, 'increase the quantity to two', added.body.conversationId);
+    expect(updated.status).toBe(200);
+    expect(updated.body.activities).toEqual([
+      { tool: 'view_cart', ok: true },
+      { tool: 'add_to_cart', ok: true },
+    ]);
+    expect(updated.body.reply).toContain('Cart updated successfully');
+    const mutation = updated.body.toolResults.find((result: { tool: string }) => result.tool === 'add_to_cart');
+    expect(mutation.data.cart.items[0]).toMatchObject({ dishId: 'D0001', quantity: 2, unitPrice: 343, lineTotal: 686 });
+    expect((await Cart.findOne({})).items).toHaveLength(1);
+    expect((await Cart.findOne({}))?.items[0].quantity).toBe(2);
+  });
+
   it('returns database-backed multi-dish combinations with both price constraints preserved', async () => {
     const value = await token();
     const response = await chat(value, 'Find two dishes, each under ₹300, combined budget ₹500');
@@ -219,9 +235,11 @@ describe('Stage 6 Twiggy Genie agent', () => {
     await request(app).post('/api/cart/items').set('Authorization', `Bearer ${value}`).send({ dishId: 'D0001', quantity: 1 });
     const preview = await chat(value, 'Preview my order');
     const id = preview.body.conversationId as string;
-    const placed = await chat(value, 'yes', id);
+    const placed = await chat(value, 'yes, place the order', id);
     expect(placed.status).toBe(200);
     expect(placed.body.activities).toEqual([{ tool: 'place_order', ok: true }]);
+    expect(placed.body.reply).toContain('Order placed successfully');
+    expect(placed.body.reply).toContain(placed.body.toolResults[0].data.order.orderId);
     expect(await Order.countDocuments()).toBe(1);
 
     const other = await token();

@@ -30,4 +30,3 @@ catalogRouter.get('/restaurants/:restaurantId/menu', async (req, res, next) => {
     next(error);
   }
 });
-

@@ -95,6 +95,16 @@
 }
 
 .group-order-view { max-width: 1080px; margin: 0 auto; }
+.visual-dish-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-top: 18px; }
+.visual-dish-card { overflow: hidden; border: 1px solid var(--line); border-radius: 15px; background: white; box-shadow: 0 8px 22px rgba(32,53,43,.06); }
+.visual-dish-image { position: relative; display: grid; place-items: center; height: 145px; overflow: hidden; color: #758477; background: linear-gradient(135deg, #eef4e8, #dce8d4); }
+.visual-dish-image > span { font-size: 1.5rem; }
+.dish-veg-badge { position: absolute; right: 9px; bottom: 9px; display: inline-flex; align-items: center; gap: 5px; border-radius: 99px; padding: 5px 8px; color: var(--dark); background: rgba(255,255,255,.92); font: .58rem 'DM Mono', monospace; }
+.dish-veg-badge i { width: 8px; height: 8px; border: 1px solid currentColor; border-radius: 2px; background: #67a842; }
+.dish-veg-badge i.egg { background: #e7b24f; }.dish-veg-badge i.nonveg { background: #c55c4e; }
+.visual-dish-body { padding: 14px; }.visual-dish-heading { display: flex; justify-content: space-between; gap: 10px; align-items: start; }.visual-dish-heading h3 { margin: 0; font: 700 1.02rem Fraunces, serif; }.visual-dish-heading strong { color: var(--orange); white-space: nowrap; }
+.visual-dish-meta { display: flex; gap: 12px; margin-top: 8px; color: #9a6d37; font: .66rem 'DM Mono', monospace; }.visual-dish-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; min-height: 34px; }.visual-dish-tags span { border-radius: 99px; padding: 4px 7px; color: #607066; background: #f1f5ee; font-size: .62rem; }.visual-dish-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 12px; }
+.group-actions-inline { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: flex-end; }
 .group-live-pill { display: inline-flex; align-items: center; gap: 7px; border: 1px solid #dce9bd; border-radius: 99px; padding: 7px 10px; color: #64843d; background: #f5fbe8; font: .63rem 'DM Mono', monospace; white-space: nowrap; }
 .group-live-pill i { width: 7px; height: 7px; border-radius: 50%; background: #83b548; box-shadow: 0 0 0 4px rgba(131,181,72,.16); }
 .group-start-card, .group-card { border: 1px solid var(--line); border-radius: 18px; padding: 24px; background: white; box-shadow: 0 10px 30px rgba(32,53,43,.045); }

@@ -4,6 +4,8 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import { createApp } from '../src/app';
 import { connectDatabase, disconnectDatabase } from '../src/config/database';
 import { GroupOrder } from '../src/models/GroupOrder';
+import { GroupConfirmation } from '../src/models/GroupConfirmation';
+import { Order } from '../src/models/Order';
 import { Restaurant } from '../src/models/Restaurant';
 import { Dish } from '../src/models/Dish';
 import { Session } from '../src/models/Session';
@@ -21,7 +23,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await Promise.all([User.deleteMany({}), Session.deleteMany({}), GroupOrder.deleteMany({})]);
+  await Promise.all([User.deleteMany({}), Session.deleteMany({}), GroupOrder.deleteMany({}), GroupConfirmation.deleteMany({}), Order.deleteMany({})]);
 });
 
 afterAll(async () => {
@@ -54,6 +56,10 @@ describe('smart group ordering', () => {
     expect(secondAdd.status).toBe(201);
     expect(secondAdd.body.group.items).toHaveLength(2);
     expect(secondAdd.body.group.total).toBe(343 * 3);
+    const reloaded = await request(app).get('/api/group-orders/' + shareToken).set('Authorization', 'Bearer ' + ownerToken).expect(200);
+    expect(reloaded.body.group.id).toBe(created.body.groupId);
+    expect(reloaded.body.group.items).toHaveLength(2);
+    expect(reloaded.body.group.total).toBe(343 * 3);
     expect(secondAdd.body.group.items.map((item: any) => item.addedByName)).toHaveLength(2);
 
     const memberItem = secondAdd.body.group.items.find((item: any) => item.addedByUserId !== firstAdd.body.group.items[0].addedByUserId);
@@ -94,5 +100,40 @@ describe('smart group ordering', () => {
     expect(rejected.status).toBe(409);
     const joined = await request(app).post('/api/group-orders/' + shareToken + '/join').set('Authorization', 'Bearer ' + jainToken).send({});
     expect(joined.status).toBe(200);
+  });
+
+  it('previews and places one combined group order with a single-use confirmation', async () => {
+    const ownerToken = await tokenFor();
+    const memberToken = await tokenFor({ budget: 800 });
+    await request(app).patch('/api/profile').set('Authorization', 'Bearer ' + ownerToken).send({
+      address: { line1: 'MG Road', city: 'Bengaluru', lat: 12.9716, lng: 77.5946 },
+    }).expect(200);
+    const created = await request(app).post('/api/group-orders').set('Authorization', 'Bearer ' + ownerToken).send({});
+    const shareToken = created.body.shareToken as string;
+    await request(app).post('/api/group-orders/' + shareToken + '/join').set('Authorization', 'Bearer ' + memberToken).send({}).expect(200);
+    await request(app).post('/api/group-orders/' + shareToken + '/items').set('Authorization', 'Bearer ' + ownerToken).send({ dishId: 'D0001', quantity: 1 }).expect(201);
+    await request(app).post('/api/group-orders/' + shareToken + '/items').set('Authorization', 'Bearer ' + memberToken).send({ dishId: 'D0001', quantity: 2 }).expect(201);
+
+    const preview = await request(app).post('/api/group-orders/' + shareToken + '/preview').set('Authorization', 'Bearer ' + ownerToken).send({}).expect(200);
+    expect(preview.body.confirmationId).toMatch(/^cnf_[A-Za-z0-9_-]{43}$/);
+    expect(preview.body.total).toBe(343 * 3);
+    expect(preview.body.items).toHaveLength(2);
+    const placed = await request(app).post('/api/group-orders/' + shareToken + '/place').set('Authorization', 'Bearer ' + ownerToken).send({ confirmationId: preview.body.confirmationId }).expect(201);
+    expect(placed.body.order.status).toBe('PLACED');
+    expect(placed.body.order.total).toBe(343 * 3);
+    await request(app).post('/api/group-orders/' + shareToken + '/place').set('Authorization', 'Bearer ' + ownerToken).send({ confirmationId: preview.body.confirmationId }).expect(409);
+  });
+
+  it('invalidates a group preview when the shared cart changes', async () => {
+    const ownerToken = await tokenFor();
+    await request(app).patch('/api/profile').set('Authorization', 'Bearer ' + ownerToken).send({ address: { line1: 'MG Road', city: 'Bengaluru', lat: 12.9716, lng: 77.5946 } }).expect(200);
+    const created = await request(app).post('/api/group-orders').set('Authorization', 'Bearer ' + ownerToken).send({});
+    const shareToken = created.body.shareToken as string;
+    await request(app).post('/api/group-orders/' + shareToken + '/items').set('Authorization', 'Bearer ' + ownerToken).send({ dishId: 'D0001', quantity: 1 }).expect(201);
+    const preview = await request(app).post('/api/group-orders/' + shareToken + '/preview').set('Authorization', 'Bearer ' + ownerToken).send({}).expect(200);
+    await request(app).post('/api/group-orders/' + shareToken + '/items').set('Authorization', 'Bearer ' + ownerToken).send({ dishId: 'D0001', quantity: 1 }).expect(201);
+    const placed = await request(app).post('/api/group-orders/' + shareToken + '/place').set('Authorization', 'Bearer ' + ownerToken).send({ confirmationId: preview.body.confirmationId });
+    expect(placed.status).toBe(409);
+    expect(placed.body.error).toBe('InvalidConfirmation');
   });
 });

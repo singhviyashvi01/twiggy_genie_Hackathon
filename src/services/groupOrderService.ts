@@ -283,6 +283,10 @@ export async function previewGroupOrder(user: AuthenticatedUser, shareToken: str
 }
 
 export async function placeGroupOrder(user: AuthenticatedUser, shareToken: string, confirmationId: string) {
+  const knownConfirmation = await GroupConfirmation.findOne({ confirmationHash: hashSnapshot(confirmationId), ownerId: user.id }).lean();
+  if (knownConfirmation && (knownConfirmation.consumedAt || knownConfirmation.expiresAt.getTime() <= Date.now())) {
+    throw new AppError(409, 'InvalidConfirmation', 'Group confirmation is invalid, expired, consumed, or the shared cart changed');
+  }
   const snapshot = await buildGroupCheckoutSnapshot(user, shareToken);
   const confirmation = await GroupConfirmation.findOneAndUpdate(
     { confirmationHash: hashSnapshot(confirmationId), ownerId: user.id, groupTokenHash: tokenHash(shareToken), cartHash: snapshot.cartHash, consumedAt: null, expiresAt: { $gt: new Date() } },
@@ -299,6 +303,7 @@ export async function placeGroupOrder(user: AuthenticatedUser, shareToken: strin
     deliveryAddressSnapshot: snapshot.deliveryAddressSnapshot, status: 'PLACED' as const, statusHistory: [{ status: 'PLACED' as const, at: now }],
   };
   await Order.create(order);
-  await GroupOrder.updateOne({ _id: confirmation.cartSnapshot && (await GroupOrder.findOne({ tokenHash: tokenHash(shareToken) }).select({ _id: 1 }).lean())?._id }, { $set: { status: 'CHECKED_OUT' } });
+  const group = await GroupOrder.findOne({ tokenHash: tokenHash(shareToken) }).select({ _id: 1 }).lean();
+  if (group) await GroupOrder.updateOne({ _id: group._id, status: 'ACTIVE' }, { $set: { status: 'CHECKED_OUT' } });
   return order;
 }

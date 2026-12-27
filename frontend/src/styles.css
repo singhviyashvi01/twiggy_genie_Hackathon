@@ -263,3 +263,10 @@ html { scroll-behavior: auto; }
 .content > * { animation: screen-enter .34s cubic-bezier(.22, 1, .36, 1) both; transform-origin: top center; }
 @keyframes screen-enter { from { opacity: 0; transform: translate3d(18px, 8px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 @media (prefers-reduced-motion: reduce) { .content > * { animation: none; } }
+
+.chat-restaurant-cards, .chat-catalog-cards { display: grid; gap: 12px; margin-top: 15px; }
+.chat-restaurant-card { display: flex; align-items: center; gap: 12px; width: 100%; border: 1px solid #dfe9c2; border-radius: 13px; padding: 12px; color: var(--ink); background: linear-gradient(135deg, #fbfff0, #f3f8e8); text-align: left; transition: transform .18s, box-shadow .18s; }
+.chat-restaurant-card:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(32,53,43,.1); }
+.chat-restaurant-mark { display: grid; place-items: center; width: 42px; height: 42px; flex: 0 0 42px; border-radius: 12px; color: var(--lime); background: var(--dark); font: 700 1.35rem Fraunces, serif; }
+.chat-restaurant-copy { min-width: 0; flex: 1; }.chat-restaurant-copy strong, .chat-restaurant-copy small { display: block; }.chat-restaurant-copy strong { font: 700 1rem Fraunces, serif; }.chat-restaurant-copy small { margin-top: 3px; color: var(--muted); font-size: .66rem; }.chat-restaurant-card > b { color: var(--orange); font-size: 1.2rem; }
+.chat-catalog-group { border: 1px solid #dfe9c2; border-radius: 14px; padding: 12px; background: #fbfff0; }.chat-catalog-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }.chat-catalog-heading h3 { margin: 6px 0 3px; font: 700 1.1rem Fraunces, serif; }.chat-catalog-heading small { color: var(--muted); font-size: .68rem; }
